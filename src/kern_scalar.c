@@ -201,7 +201,9 @@ void sbl_k_swiglu_rq(const int8_t *gate, const int8_t *up,
 }
 
 /* Causal GQA attention: outer loop over kv_head so all (Hq/Hkv) query heads
- * reuse the L1-resident K/V slices (7x KV bandwidth reduction on Qwen2.5-0.5B). */
+ * reuse the L1-resident K/V slices (7x KV bandwidth reduction on Qwen2.5-0.5B).
+ * Uses a 64-element tile (512 B stack) and two-pass max/sum so the kernel stack
+ * frame stays well under 1024 bytes for any T <= 2048 and D <= 256. */
 void sbl_k_gqa_causal_attn(const int8_t *q, const int8_t *k, const int8_t *v,
                            const int32_t *exp_tab, uint32_t T, uint32_t Hq,
                            uint32_t Hkv, uint32_t D, int32_t qk_shift,
@@ -209,16 +211,15 @@ void sbl_k_gqa_causal_attn(const int8_t *q, const int8_t *k, const int8_t *v,
   uint32_t gqa = Hq / Hkv;
   uint32_t q_stride = Hq * D;
   uint32_t kv_stride = Hkv * D;
-  int8_t scores[2048];
-  int64_t v_acc[256];
+  int64_t v_acc[64];
 
   for (uint32_t kvh = 0; kvh < Hkv; kvh++) {
     for (uint32_t g = 0; g < gqa; g++) {
       uint32_t qh = kvh * gqa + g;
       for (uint32_t t = 0; t < T; t++) {
         const int8_t *qt = q + (uint64_t)t * q_stride + (uint64_t)qh * D;
+        int8_t *ot = out + (uint64_t)t * q_stride + (uint64_t)qh * D;
         int32_t mx = -128;
-        uint64_t sum = 0;
 
         for (uint32_t j = 0; j <= t; j++) {
           const int8_t *kj = k + (uint64_t)j * kv_stride + (uint64_t)kvh * D;
@@ -226,22 +227,30 @@ void sbl_k_gqa_causal_attn(const int8_t *q, const int8_t *k, const int8_t *v,
           for (uint32_t d = 0; d < D; d++)
             dot += (int32_t)qt[d] * (int32_t)kj[d];
           int8_t s = sbl_sat8(sbl_rshift_round((int64_t)dot, (unsigned)qk_shift));
-          scores[j] = s;
           if (s > mx) mx = s;
         }
 
-        for (uint32_t d = 0; d < D; d++) v_acc[d] = 0;
-        for (uint32_t j = 0; j <= t; j++) {
-          uint64_t e = (uint64_t)exp_tab[mx - scores[j]];
-          const int8_t *vj = v + (uint64_t)j * kv_stride + (uint64_t)kvh * D;
-          sum += e;
-          for (uint32_t d = 0; d < D; d++)
-            v_acc[d] += (int64_t)e * (int64_t)vj[d];
+        for (uint32_t d0 = 0; d0 < D; d0 += 64u) {
+          uint32_t dlen = (D - d0 < 64u) ? (D - d0) : 64u;
+          uint64_t sum = 0;
+          for (uint32_t d = 0; d < dlen; d++) v_acc[d] = 0;
+          for (uint32_t j = 0; j <= t; j++) {
+            const int8_t *kj = k + (uint64_t)j * kv_stride + (uint64_t)kvh * D;
+            const int8_t *vj =
+                v + (uint64_t)j * kv_stride + (uint64_t)kvh * D + d0;
+            int32_t dot = 0;
+            for (uint32_t d = 0; d < D; d++)
+              dot += (int32_t)qt[d] * (int32_t)kj[d];
+            int8_t s =
+                sbl_sat8(sbl_rshift_round((int64_t)dot, (unsigned)qk_shift));
+            uint64_t e = (uint64_t)exp_tab[mx - s];
+            sum += e;
+            for (uint32_t d = 0; d < dlen; d++)
+              v_acc[d] += (int64_t)e * (int64_t)vj[d];
+          }
+          for (uint32_t d = 0; d < dlen; d++)
+            ot[d0 + d] = sbl_sat8(sbl_div_round(v_acc[d], (int64_t)sum));
         }
-
-        int8_t *ot = out + (uint64_t)t * q_stride + (uint64_t)qh * D;
-        for (uint32_t d = 0; d < D; d++)
-          ot[d] = sbl_sat8(sbl_div_round(v_acc[d], (int64_t)sum));
       }
     }
   }

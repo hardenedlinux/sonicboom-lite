@@ -37,10 +37,14 @@ uint64_t sbl_buf_bytes(const struct sbl_buf_desc *b) {
 
 /* Logical 2-D view: rows = product of all dims but the last of the rank. */
 static uint32_t last_dim(const struct sbl_buf_desc *b) {
-  return b->shape[b->rank - 1];
+  uint8_t rk = b->rank;
+  if (rk < 1u || rk > 4u) return 0u;
+  return b->shape[rk - 1u];
 }
 static uint64_t rows(const struct sbl_buf_desc *b) {
-  return sbl_buf_elems(b) / last_dim(b);
+  uint32_t ld = last_dim(b);
+  if (ld == 0u) return 0u;
+  return sbl_buf_elems(b) / ld;
 }
 
 static int verify_buffer(const struct sbl_buf_desc *b, uint32_t arena_bytes,
@@ -67,26 +71,64 @@ static int verify_buffer(const struct sbl_buf_desc *b, uint32_t arena_bytes,
 }
 
 #define BUF(id) (&p->buf[(id)])
-#define IS(id, dt) (BUF(id)->dtype == (dt))
+#define IS(id, dt) ((id) < n_buf && BUF(id)->dtype == (dt))
 
 /* Constant tables read at verification time (consts are immutable after
- * load, so checking them once is enough). */
-static const int32_t *cdata32(const struct sbl_plan *p, uint32_t id) {
-  return (const int32_t *)(const void *)(p->data + BUF(id)->offset);
+ * load, so checking them once is enough). Per-element bounds checks keep
+ * every dereference locally self-verifying for static analyzers. */
+static int check_i32_range(const struct sbl_plan *p, uint32_t id,
+                           uint32_t n_buf, uint32_t n, int64_t lo,
+                           int64_t hi) {
+  uint32_t off;
+  if (id >= n_buf || !p->data) return -1;
+  off = BUF(id)->offset;
+  if ((off & 3u) != 0u || (uint64_t)off + (uint64_t)n * 4u > p->data_len)
+    return -1;
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t pos = (uint64_t)off + (uint64_t)i * 4u;
+    int32_t v;
+    if (pos + 4u > p->data_len) return -1;
+    v = *(const int32_t *)(const void *)(p->data + pos);
+    if (v < lo || v > hi) return -1;
+  }
+  return 0;
 }
 
-static int is_const(const struct sbl_plan *p, uint32_t id) {
-  return BUF(id)->kind == SBL_BUF_CONST;
+static int check_u32_lt(const struct sbl_plan *p, uint32_t id, uint32_t n_buf,
+                        uint32_t n, uint32_t lim) {
+  uint32_t off;
+  if (id >= n_buf || !p->data) return -1;
+  off = BUF(id)->offset;
+  if ((off & 3u) != 0u || (uint64_t)off + (uint64_t)n * 4u > p->data_len)
+    return -1;
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t pos = (uint64_t)off + (uint64_t)i * 4u;
+    uint32_t v;
+    if (pos + 4u > p->data_len) return -1;
+    v = *(const uint32_t *)(const void *)(p->data + pos);
+    if (v >= lim) return -1;
+  }
+  return 0;
 }
 
-static int check_matmul(const struct sbl_plan *p, const struct sbl_op_desc *o,
-                        int rq, uint64_t *cost) {
+static int check_exp_tab(const struct sbl_plan *p, uint32_t id,
+                         uint32_t n_buf) {
+  if (check_i32_range(p, id, n_buf, 256u, 0, 65536)) return -1;
+  return check_i32_range(p, id, n_buf, 1u, 1, 65536);
+}
+
+static int is_const(const struct sbl_plan *p, uint32_t id, uint32_t n_buf) {
+  return id < n_buf && BUF(id)->kind == SBL_BUF_CONST;
+}
+
+static int check_matmul(const struct sbl_plan *p, uint32_t n_buf,
+                        const struct sbl_op_desc *o, int rq, uint64_t *cost) {
   uint32_t a = o->in[0], w = o->in[1], bias = o->in[2], out = o->out;
   uint32_t M, N, K;
   if (!IS(a, SBL_I8) || !IS(w, SBL_I8)) return -1;
   if (BUF(w)->rank != 2) return -1;
   K = last_dim(BUF(a));
-  if (BUF(w)->shape[1] != K || K > SBL_MAX_K) return -1;
+  if (K == 0 || BUF(w)->shape[1] != K || K > SBL_MAX_K) return -1;
   N = BUF(w)->shape[0];
   if (rows(BUF(a)) > UINT32_MAX) return -1;
   M = (uint32_t)rows(BUF(a));
@@ -94,14 +136,11 @@ static int check_matmul(const struct sbl_plan *p, const struct sbl_op_desc *o,
   if (last_dim(BUF(out)) != N || rows(BUF(out)) != M) return -1;
   /* Bias: |bias| + K * 2^14 must stay within int32. */
   if (bias != SBL_NO_BUF) {
-    const int32_t *bt;
     int64_t lim = (int64_t)INT32_MAX - (int64_t)K * 16384;
     if (!IS(bias, SBL_I32) || BUF(bias)->rank != 1 ||
-        BUF(bias)->shape[0] != N || !is_const(p, bias))
+        BUF(bias)->shape[0] != N || !is_const(p, bias, n_buf))
       return -1;
-    bt = cdata32(p, bias);
-    for (uint32_t i = 0; i < N; i++)
-      if (bt[i] > lim || bt[i] < -lim) return -1;
+    if (check_i32_range(p, bias, n_buf, N, -lim, lim)) return -1;
   }
   if (rq) {
     uint32_t mt = o->in[3], st = o->in[4];
@@ -109,15 +148,13 @@ static int check_matmul(const struct sbl_plan *p, const struct sbl_op_desc *o,
     if (mt == SBL_NO_BUF) {
       if (o->p[0] < (1 << 30) || o->p[1] < 0 || o->p[1] > 31) return -1;
     } else {
-      const int32_t *m, *s;
-      if (!IS(mt, SBL_I32) || !IS(st, SBL_I32) || !is_const(p, mt) ||
-          !is_const(p, st) || sbl_buf_elems(BUF(mt)) != N ||
+      if (!IS(mt, SBL_I32) || !IS(st, SBL_I32) || !is_const(p, mt, n_buf) ||
+          !is_const(p, st, n_buf) || sbl_buf_elems(BUF(mt)) != N ||
           sbl_buf_elems(BUF(st)) != N)
         return -1;
-      m = cdata32(p, mt);
-      s = cdata32(p, st);
-      for (uint32_t i = 0; i < N; i++)
-        if (m[i] < (1 << 30) || s[i] < 0 || s[i] > 31) return -1;
+      if (check_i32_range(p, mt, n_buf, N, (int64_t)(1 << 30), INT32_MAX))
+        return -1;
+      if (check_i32_range(p, st, n_buf, N, 0, 31)) return -1;
     }
     if (o->p[2] != 0 && o->p[2] != 1) return -1;
   } else {
@@ -135,13 +172,13 @@ static int same_shape(const struct sbl_buf_desc *x, const struct sbl_buf_desc *y
   return 1;
 }
 
-static int check_qg32_matmul(const struct sbl_plan *p,
+static int check_qg32_matmul(const struct sbl_plan *p, uint32_t n_buf,
                              const struct sbl_op_desc *o, uint32_t blk_bytes,
                              int is_lmhead, uint64_t *cost) {
   uint32_t a = o->in[0], w = o->in[1], bias = o->in[2], st = o->in[3];
   uint32_t out = o->out;
   uint32_t K = (uint32_t)o->p[2], N, M, n_groups;
-  if (!IS(a, SBL_I8) || !IS(w, SBL_U8) || !is_const(p, w)) return -1;
+  if (!IS(a, SBL_I8) || !IS(w, SBL_U8) || !is_const(p, w, n_buf)) return -1;
   if (BUF(w)->rank != 2) return -1;
   if (o->p[2] <= 0 || (K % SBL_GROUP_SIZE) != 0 || K > 65536u) return -1;
   if (last_dim(BUF(a)) != K) return -1;
@@ -155,17 +192,14 @@ static int check_qg32_matmul(const struct sbl_plan *p,
 
   if (bias != SBL_NO_BUF) {
     if (!IS(bias, SBL_I32) || BUF(bias)->rank != 1 ||
-        BUF(bias)->shape[0] != N || !is_const(p, bias))
+        BUF(bias)->shape[0] != N || !is_const(p, bias, n_buf))
       return -1;
   }
   if (st != SBL_NO_BUF) {
-    const int32_t *sv;
     if (!IS(st, SBL_I32) || BUF(st)->rank != 1 || BUF(st)->shape[0] != N ||
-        !is_const(p, st))
+        !is_const(p, st, n_buf))
       return -1;
-    sv = cdata32(p, st);
-    for (uint32_t i = 0; i < N; i++)
-      if (sv[i] < 0 || sv[i] > 62) return -1;
+    if (check_i32_range(p, st, n_buf, N, 0, 62)) return -1;
   }
 
   if (!is_lmhead) {
@@ -177,13 +211,10 @@ static int check_qg32_matmul(const struct sbl_plan *p,
     if (!IS(out, SBL_I32) || BUF(out)->rank != 1) return -1;
     n_out = BUF(out)->shape[0];
     if (rids != SBL_NO_BUF) {
-      const uint32_t *rv;
       if (!IS(rids, SBL_U32) || BUF(rids)->rank != 1 ||
-          BUF(rids)->shape[0] != n_out || !is_const(p, rids))
+          BUF(rids)->shape[0] != n_out || !is_const(p, rids, n_buf))
         return -1;
-      rv = (const uint32_t *)(const void *)(p->data + BUF(rids)->offset);
-      for (uint32_t i = 0; i < n_out; i++)
-        if (rv[i] >= N) return -1;
+      if (check_u32_lt(p, rids, n_buf, n_out, N)) return -1;
     } else if (n_out != N) {
       return -1;
     }
@@ -192,16 +223,16 @@ static int check_qg32_matmul(const struct sbl_plan *p,
   return 0;
 }
 
-static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
-                    uint64_t *cost) {
+static int check_op(const struct sbl_plan *p, uint32_t n_buf,
+                    const struct sbl_op_desc *o, uint64_t *cost) {
   uint32_t x = o->in[0], out = o->out;
   switch (o->opcode) {
   case SBL_OP_MATMUL_RQ:
     if (o->n_in != 5) return -1;
-    return check_matmul(p, o, 1, cost);
+    return check_matmul(p, n_buf, o, 1, cost);
   case SBL_OP_MATMUL_I32:
     if (o->n_in != 3) return -1;
-    return check_matmul(p, o, 0, cost);
+    return check_matmul(p, n_buf, o, 0, cost);
   case SBL_OP_ADD_RQ: {
     uint32_t y = o->in[1];
     if (o->n_in != 2 || !IS(x, SBL_I8) || !IS(y, SBL_I8) || !IS(out, SBL_I8))
@@ -215,41 +246,34 @@ static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
     uint32_t t = o->in[1];
     if (o->n_in != 2 || !IS(x, SBL_I8) || !IS(out, SBL_I8) || !IS(t, SBL_I8))
       return -1;
-    if (!is_const(p, t) || sbl_buf_elems(BUF(t)) != 256) return -1;
+    if (!is_const(p, t, n_buf) || sbl_buf_elems(BUF(t)) != 256) return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     *cost += sbl_buf_elems(BUF(x));
     return 0;
   }
   case SBL_OP_SOFTMAX: {
     uint32_t t = o->in[1];
-    const int32_t *e;
     if (o->n_in != 2 || !IS(x, SBL_I8) || !IS(out, SBL_I8) || !IS(t, SBL_I32))
       return -1;
-    if (!is_const(p, t) || sbl_buf_elems(BUF(t)) != 256) return -1;
+    if (!is_const(p, t, n_buf) || sbl_buf_elems(BUF(t)) != 256) return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     if (last_dim(BUF(x)) > 32767) return -1;
-    e = cdata32(p, t);
-    if (e[0] < 1) return -1;
-    for (uint32_t i = 0; i < 256; i++)
-      if (e[i] < 0 || e[i] > 65536) return -1;
+    if (check_exp_tab(p, t, n_buf)) return -1;
     *cost += 3 * sbl_buf_elems(BUF(x));
     return 0;
   }
   case SBL_OP_LAYERNORM: {
     uint32_t g = o->in[1], b = o->in[2], L;
-    const int32_t *gt;
     if (o->n_in != 3 || !IS(x, SBL_I8) || !IS(out, SBL_I8) || !IS(g, SBL_I32) ||
         !IS(b, SBL_I32))
       return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     L = last_dim(BUF(x));
-    if (L > 65535) return -1;
-    if (!is_const(p, g) || !is_const(p, b) || sbl_buf_elems(BUF(g)) != L ||
-        sbl_buf_elems(BUF(b)) != L)
+    if (L == 0 || L > 65535) return -1;
+    if (!is_const(p, g, n_buf) || !is_const(p, b, n_buf) ||
+        sbl_buf_elems(BUF(g)) != L || sbl_buf_elems(BUF(b)) != L)
       return -1;
-    gt = cdata32(p, g);
-    for (uint32_t i = 0; i < L; i++)
-      if (gt[i] > (1 << 24) || gt[i] < -(1 << 24)) return -1;
+    if (check_i32_range(p, g, n_buf, L, -(1 << 24), (1 << 24))) return -1;
     if (o->p[0] < 0 || o->p[0] > 62) return -1;
     *cost += 3 * sbl_buf_elems(BUF(x));
     return 0;
@@ -283,15 +307,14 @@ static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
     return 0;
   case SBL_OP_RMSNORM: {
     uint32_t g = o->in[1], L;
-    const int32_t *gt;
     if (o->n_in != 2 || !IS(x, SBL_I8) || !IS(out, SBL_I8) || !IS(g, SBL_I32))
       return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     L = last_dim(BUF(x));
-    if (L > 65535u || !is_const(p, g) || sbl_buf_elems(BUF(g)) != L) return -1;
-    gt = cdata32(p, g);
-    for (uint32_t i = 0; i < L; i++)
-      if (gt[i] > (1 << 24) || gt[i] < -(1 << 24)) return -1;
+    if (L == 0 || L > 65535u || !is_const(p, g, n_buf) ||
+        sbl_buf_elems(BUF(g)) != L)
+      return -1;
+    if (check_i32_range(p, g, n_buf, L, -(1 << 24), (1 << 24))) return -1;
     if (o->p[0] < 0 || o->p[0] > 62 || o->p[1] < 0 || o->p[1] > (1 << 20))
       return -1;
     *cost += 2 * sbl_buf_elems(BUF(x));
@@ -304,8 +327,9 @@ static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
         !IS(st, SBL_I16))
       return -1;
     if (BUF(x)->rank != 2 || !same_shape(BUF(x), BUF(out))) return -1;
-    if (!is_const(p, ct) || !is_const(p, st) || BUF(ct)->rank != 2 ||
-        BUF(st)->rank != 2 || !same_shape(BUF(ct), BUF(st)))
+    if (!is_const(p, ct, n_buf) || !is_const(p, st, n_buf) ||
+        BUF(ct)->rank != 2 || BUF(st)->rank != 2 ||
+        !same_shape(BUF(ct), BUF(st)))
       return -1;
     if (o->p[0] <= 0 || o->p[1] < 2 || o->p[2] < 0) return -1;
     T = BUF(x)->shape[0];
@@ -325,7 +349,7 @@ static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
         !IS(lut, SBL_I16))
       return -1;
     if (!same_shape(BUF(x), BUF(up)) || !same_shape(BUF(x), BUF(out))) return -1;
-    if (!is_const(p, lut) || sbl_buf_elems(BUF(lut)) != 256u) return -1;
+    if (!is_const(p, lut, n_buf) || sbl_buf_elems(BUF(lut)) != 256u) return -1;
     if (o->p[0] < 0 || o->p[0] > 62) return -1;
     *cost += 2 * sbl_buf_elems(BUF(x));
     return 0;
@@ -333,7 +357,6 @@ static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
   case SBL_OP_GQA_CAUSAL_ATTN: {
     uint32_t kb = o->in[1], vb = o->in[2], et = o->in[3];
     uint32_t T, Hq, Hkv, D;
-    const int32_t *e;
     if (o->n_in != 4 || !IS(x, SBL_I8) || !IS(kb, SBL_I8) || !IS(vb, SBL_I8) ||
         !IS(et, SBL_I32) || !IS(out, SBL_I8))
       return -1;
@@ -352,26 +375,23 @@ static int check_op(const struct sbl_plan *p, const struct sbl_op_desc *o,
     if ((uint64_t)Hq * D != BUF(x)->shape[1] ||
         (uint64_t)Hkv * D != BUF(kb)->shape[1])
       return -1;
-    if (!is_const(p, et) || sbl_buf_elems(BUF(et)) != 256u) return -1;
-    e = cdata32(p, et);
-    if (e[0] < 1) return -1;
-    for (uint32_t i = 0; i < 256u; i++)
-      if (e[i] < 0 || e[i] > 65536) return -1;
+    if (!is_const(p, et, n_buf) || sbl_buf_elems(BUF(et)) != 256u) return -1;
+    if (check_exp_tab(p, et, n_buf)) return -1;
     *cost += (uint64_t)Hq * T * T * D;
     return 0;
   }
   case SBL_OP_Q4G32_MATMUL_RQ:
     if (o->n_in != 4) return -1;
-    return check_qg32_matmul(p, o, SBL_Q4G32_BLK_BYTES, 0, cost);
+    return check_qg32_matmul(p, n_buf, o, SBL_Q4G32_BLK_BYTES, 0, cost);
   case SBL_OP_Q8G32_MATMUL_RQ:
     if (o->n_in != 4) return -1;
-    return check_qg32_matmul(p, o, SBL_Q8G32_BLK_BYTES, 0, cost);
+    return check_qg32_matmul(p, n_buf, o, SBL_Q8G32_BLK_BYTES, 0, cost);
   case SBL_OP_Q4G32_LMHEAD_I32:
     if (o->n_in != 5) return -1;
-    return check_qg32_matmul(p, o, SBL_Q4G32_BLK_BYTES, 1, cost);
+    return check_qg32_matmul(p, n_buf, o, SBL_Q4G32_BLK_BYTES, 1, cost);
   case SBL_OP_Q8G32_LMHEAD_I32:
     if (o->n_in != 5) return -1;
-    return check_qg32_matmul(p, o, SBL_Q8G32_BLK_BYTES, 1, cost);
+    return check_qg32_matmul(p, n_buf, o, SBL_Q8G32_BLK_BYTES, 1, cost);
   default:
     return -1;
   }
@@ -388,109 +408,128 @@ int sbl_plan_verify(struct sbl_plan *out, const uint8_t *plan, uint32_t plan_len
                     uint32_t ws_words) {
   struct sbl_plan pl, *p = &pl;
   const struct sbl_plan_hdr *h;
+  uint32_t n_buf, n_op, rem, max_buf, buf_bytes, max_op;
+  uint32_t in0, in1, out_id;
   uint64_t need, cost = 0;
 
   if (!out || !plan || ((uintptr_t)plan % 8) != 0) return SBL_E_ARG;
-  if (data_len && ((uintptr_t)data % 8) != 0) return SBL_E_ARG;
+  if (data_len && (!data || ((uintptr_t)data % 8) != 0)) return SBL_E_ARG;
   if (plan_len < sizeof(*h)) return SBL_E_PLAN;
   h = (const struct sbl_plan_hdr *)(const void *)plan;
   if (h->magic != SBL_PLAN_MAGIC || h->version < 1u ||
       h->version > SBL_PLAN_VERSION || h->flags != 0)
     return SBL_E_PLAN;
-  if (h->n_buf == 0 || h->n_buf > SBL_MAX_BUF || h->n_op == 0 ||
-      h->n_op > SBL_MAX_OP)
-    return SBL_E_PLAN;
-  need = sizeof(*h) + (uint64_t)h->n_buf * sizeof(struct sbl_buf_desc) +
-         (uint64_t)h->n_op * sizeof(struct sbl_op_desc);
+  rem = plan_len - (uint32_t)sizeof(*h);
+  max_buf = rem / (uint32_t)sizeof(struct sbl_buf_desc);
+  n_buf = h->n_buf;
+  if (n_buf == 0 || n_buf > SBL_MAX_BUF || n_buf > max_buf) return SBL_E_PLAN;
+  buf_bytes = n_buf * (uint32_t)sizeof(struct sbl_buf_desc);
+  max_op = (rem - buf_bytes) / (uint32_t)sizeof(struct sbl_op_desc);
+  n_op = h->n_op;
+  if (n_op == 0 || n_op > SBL_MAX_OP || n_op > max_op) return SBL_E_PLAN;
+  need = sizeof(*h) + (uint64_t)buf_bytes +
+         (uint64_t)n_op * sizeof(struct sbl_op_desc);
   if (need != plan_len) return SBL_E_PLAN;
 
   p->hdr = h;
   p->buf = (const struct sbl_buf_desc *)(const void *)(plan + sizeof(*h));
   p->op = (const struct sbl_op_desc *)(const void *)(plan + sizeof(*h) +
-                                                     (uint64_t)h->n_buf *
-                                                         sizeof(struct sbl_buf_desc));
+                                                     buf_bytes);
   p->data = data;
   p->data_len = data_len;
 
-  for (uint32_t i = 0; i < h->n_buf; i++)
+  for (uint32_t i = 0; i < n_buf; i++)
     if (verify_buffer(&p->buf[i], h->arena_bytes, data_len)) return SBL_E_PLAN;
 
   /* Inputs and output. */
-  if (h->input0 >= h->n_buf || BUF(h->input0)->kind != SBL_BUF_ARENA)
+  in0 = h->input0;
+  in1 = h->input1;
+  out_id = h->output;
+  if (in0 >= n_buf || BUF(in0)->kind != SBL_BUF_ARENA) return SBL_E_PLAN;
+  if (in1 != SBL_NO_BUF &&
+      (in1 >= n_buf || in1 == in0 || BUF(in1)->kind != SBL_BUF_ARENA))
     return SBL_E_PLAN;
-  if (h->input1 != SBL_NO_BUF &&
-      (h->input1 >= h->n_buf || h->input1 == h->input0 ||
-       BUF(h->input1)->kind != SBL_BUF_ARENA))
-    return SBL_E_PLAN;
-  if (h->output >= h->n_buf || BUF(h->output)->kind != SBL_BUF_ARENA ||
-      !IS(h->output, SBL_I32) || BUF(h->output)->rank != 1)
+  if (out_id >= n_buf || BUF(out_id)->kind != SBL_BUF_ARENA ||
+      !IS(out_id, SBL_I32) || BUF(out_id)->rank != 1)
     return SBL_E_PLAN;
 
   /* Ops: ids in range, outputs are arena buffers, then per-op rules. */
-  for (uint32_t i = 0; i < h->n_op; i++) {
-    const struct sbl_op_desc *o = &p->op[i];
-    if (o->n_out != 1 || o->n_in == 0 || o->n_in > SBL_MAX_IN) return SBL_E_PLAN;
+  for (uint32_t i = 0; i < n_op; i++) {
+    uint64_t op_off = (uint64_t)sizeof(*h) + (uint64_t)buf_bytes +
+                      (uint64_t)i * sizeof(struct sbl_op_desc);
+    struct sbl_op_desc op;
+    if (op_off + sizeof(struct sbl_op_desc) > plan_len) return SBL_E_PLAN;
+    op = *(const struct sbl_op_desc *)(const void *)(plan + op_off);
+    if (op.n_out != 1 || op.n_in == 0 || op.n_in > SBL_MAX_IN)
+      return SBL_E_PLAN;
     for (uint32_t j = 0; j < SBL_MAX_IN; j++) {
-      if (j < o->n_in) {
+      if (j < op.n_in) {
         /* Optional matmul/lmhead inputs may be SBL_NO_BUF. */
-        if (o->in[j] == SBL_NO_BUF) {
-          int optional = (o->opcode == SBL_OP_MATMUL_RQ && j >= 2) ||
-                         (o->opcode == SBL_OP_MATMUL_I32 && j == 2) ||
-                         ((o->opcode == SBL_OP_Q4G32_MATMUL_RQ ||
-                           o->opcode == SBL_OP_Q8G32_MATMUL_RQ ||
-                           o->opcode == SBL_OP_Q4G32_LMHEAD_I32 ||
-                           o->opcode == SBL_OP_Q8G32_LMHEAD_I32) &&
+        if (op.in[j] == SBL_NO_BUF) {
+          int optional = (op.opcode == SBL_OP_MATMUL_RQ && j >= 2) ||
+                         (op.opcode == SBL_OP_MATMUL_I32 && j == 2) ||
+                         ((op.opcode == SBL_OP_Q4G32_MATMUL_RQ ||
+                           op.opcode == SBL_OP_Q8G32_MATMUL_RQ ||
+                           op.opcode == SBL_OP_Q4G32_LMHEAD_I32 ||
+                           op.opcode == SBL_OP_Q8G32_LMHEAD_I32) &&
                           j >= 2);
           if (!optional) return SBL_E_PLAN;
-        } else if (o->in[j] >= h->n_buf) {
+        } else if (op.in[j] >= n_buf) {
           return SBL_E_PLAN;
         }
-      } else if (o->in[j] != SBL_NO_BUF) {
+      } else if (op.in[j] != SBL_NO_BUF) {
         return SBL_E_PLAN;
       }
     }
-    if (o->out >= h->n_buf || BUF(o->out)->kind != SBL_BUF_ARENA ||
-        o->out == h->input0 || o->out == h->input1)
+    if (op.out >= n_buf || BUF(op.out)->kind != SBL_BUF_ARENA ||
+        op.out == in0 || op.out == in1)
       return SBL_E_PLAN;
-    if (check_op(p, o, &cost)) return SBL_E_PLAN;
+    if (check_op(p, n_buf, &op, &cost)) return SBL_E_PLAN;
   }
 
   /* Def-before-use and single definition, in op order. ws holds, per
    * buffer, the defining op (-1 = plan input, -2 = undefined) and the last
    * op that reads it. */
-  if (!ws || ws_words < 2u * h->n_buf) return SBL_E_ARG;
+  if (!ws || ws_words < 2u * n_buf) return SBL_E_ARG;
   {
-    int32_t *def = ws, *last = ws + h->n_buf;
-    for (uint32_t i = 0; i < h->n_buf; i++) {
+    int32_t *def = ws, *last = ws + n_buf;
+    for (uint32_t i = 0; i < n_buf; i++) {
       def[i] = -2;
       last[i] = -2;
     }
-    def[h->input0] = -1;
-    if (h->input1 != SBL_NO_BUF) def[h->input1] = -1;
-    for (uint32_t i = 0; i < h->n_op; i++) {
-      const struct sbl_op_desc *o = &p->op[i];
-      for (uint32_t j = 0; j < o->n_in; j++) {
-        uint32_t id = o->in[j];
-        if (id == SBL_NO_BUF || BUF(id)->kind == SBL_BUF_CONST) continue;
+    def[in0] = -1;
+    if (in1 != SBL_NO_BUF) def[in1] = -1;
+    for (uint32_t i = 0; i < n_op; i++) {
+      uint64_t op_off = (uint64_t)sizeof(*h) + (uint64_t)buf_bytes +
+                        (uint64_t)i * sizeof(struct sbl_op_desc);
+      struct sbl_op_desc op;
+      if (op_off + sizeof(struct sbl_op_desc) > plan_len) return SBL_E_PLAN;
+      op = *(const struct sbl_op_desc *)(const void *)(plan + op_off);
+      if (op.n_in > SBL_MAX_IN || op.out >= n_buf) return SBL_E_PLAN;
+      for (uint32_t j = 0; j < op.n_in; j++) {
+        uint32_t id = op.in[j];
+        if (id == SBL_NO_BUF) continue;
+        if (id >= n_buf) return SBL_E_PLAN;
+        if (BUF(id)->kind == SBL_BUF_CONST) continue;
         if (def[id] == -2) return SBL_E_PLAN; /* read before written */
         last[id] = (int32_t)i;
       }
-      if (def[o->out] != -2) return SBL_E_PLAN; /* written twice */
-      def[o->out] = (int32_t)i;
+      if (def[op.out] != -2) return SBL_E_PLAN; /* written twice */
+      def[op.out] = (int32_t)i;
     }
-    if (def[h->output] < 0) return SBL_E_PLAN; /* scores must be computed */
-    last[h->output] = (int32_t)h->n_op;
+    if (def[out_id] < 0) return SBL_E_PLAN; /* scores must be computed */
+    last[out_id] = (int32_t)n_op;
 
     /* No two arena buffers live at the same time may overlap. O(n_buf^2)
      * with n_buf <= 4096. */
-    for (uint32_t a = 0; a < h->n_buf; a++) {
+    for (uint32_t a = 0; a < n_buf; a++) {
       int32_t da = def[a], la = last[a];
       uint64_t a0, a1;
       if (BUF(a)->kind != SBL_BUF_ARENA || da == -2) continue;
       if (la < da) la = da; /* defined, never read */
       a0 = BUF(a)->offset;
       a1 = a0 + sbl_buf_bytes(BUF(a));
-      for (uint32_t b = a + 1; b < h->n_buf; b++) {
+      for (uint32_t b = a + 1; b < n_buf; b++) {
         int32_t db = def[b], lb = last[b];
         uint64_t b0, b1;
         if (BUF(b)->kind != SBL_BUF_ARENA || db == -2) continue;

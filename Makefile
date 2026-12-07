@@ -11,7 +11,7 @@ SRC = src/sbl.c src/plan.c src/kern_scalar.c src/blake2s.c src/spx_b2s.c src/lea
 BUILD = build
 OBJ = $(SRC:%.c=$(BUILD)/%.o)
 
-TEST_CFLAGS = -std=gnu11 -O1 -g -Wall -Wextra -Iinclude \
+TEST_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Iinclude \
               -fsanitize=address,undefined -fno-sanitize-recover=all \
               -fno-strict-overflow -fno-strict-aliasing
 
@@ -23,7 +23,7 @@ $(BUILD)/libsbl.so: $(SRC)
 
 $(BUILD)/sbl-sign: tools/sbl-sign.c src/blake2s.c src/spx_b2s.c
 	@mkdir -p $(BUILD)
-	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc $^ -o $@
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc $^ -o $@
 
 .PHONY: all shared test check-freestanding check-license clean
 all: $(BUILD)/libsbl.a $(BUILD)/sbl-sign
@@ -74,7 +74,7 @@ $(BUILD)/test_v2: tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c
 
 $(BUILD)/bench_v2: tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c
 	@mkdir -p $(BUILD)
-	$(CC) -std=gnu11 -O3 -Wall -Wextra -Iinclude -DSBL_ENABLE_X86_SIMD \
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O3 -Wall -Wextra -Iinclude -DSBL_ENABLE_X86_SIMD \
 	  -fno-strict-overflow -fno-strict-aliasing tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c -o $@
 
 tests/data/manifest.txt: $(BUILD)/sbl-sign tests/gen.py tools/sblfmt.py tools/sblref.py

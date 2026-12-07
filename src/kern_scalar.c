@@ -243,13 +243,20 @@ void sbl_k_gqa_causal_attn(const int8_t *q, const int8_t *k, const int8_t *v,
               dot += (int32_t)qt[d] * (int32_t)kj[d];
             int8_t s =
                 sbl_sat8(sbl_rshift_round((int64_t)dot, (unsigned)qk_shift));
-            uint64_t e = (uint64_t)exp_tab[mx - s];
+            int32_t diff = mx - (int32_t)s;
+            if (diff < 0) diff = 0;
+            else if (diff > 255) diff = 255;
+            uint64_t e = (uint64_t)exp_tab[diff];
             sum += e;
             for (uint32_t d = 0; d < dlen; d++)
               v_acc[d] += (int64_t)e * (int64_t)vj[d];
           }
-          for (uint32_t d = 0; d < dlen; d++)
-            ot[d0 + d] = sbl_sat8(sbl_div_round(v_acc[d], (int64_t)sum));
+          if (sum > 0u) {
+            for (uint32_t d = 0; d < dlen; d++)
+              ot[d0 + d] = sbl_sat8(sbl_div_round(v_acc[d], (int64_t)sum));
+          } else {
+            for (uint32_t d = 0; d < dlen; d++) ot[d0 + d] = 0;
+          }
         }
       }
     }

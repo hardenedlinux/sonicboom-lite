@@ -33,11 +33,16 @@ enum sbl_err {
 enum sbl_dtype {
   SBL_I8 = 1,
   SBL_I32 = 2,
-  SBL_U16 = 3 /* token ids */
+  SBL_U16 = 3, /* 16-bit token ids */
+  SBL_U32 = 4, /* 32-bit token ids (e.g. 152k vocab) and row indices */
+  SBL_I16 = 5, /* Q1.14 RoPE tables, int16 SiLU LUTs */
+  SBL_U8 = 6   /* packed quantized weight blocks (Q4G32 / Q8G32) */
 };
 
 /* CPU feature bits passed by the caller (sbl never probes the CPU). */
-#define SBL_CPU_SCALAR 0ull /* always available */
+#define SBL_CPU_SCALAR 0ull       /* always available */
+#define SBL_CPU_AVX2 (1ull << 0)  /* x86-64 AVX2 bit-identical path */
+#define SBL_CPU_AVX_VNNI (1ull << 1) /* x86-64 AVX-VNNI (VPDPBUSD) path */
 
 typedef struct {
   uint8_t *base;

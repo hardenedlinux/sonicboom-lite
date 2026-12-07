@@ -34,9 +34,74 @@ void sbl_k_layernorm(const int8_t *x, const int32_t *gamma,
  * written). */
 int sbl_k_gather(const uint16_t *ids, const int8_t *table, uint32_t T,
                  uint32_t V, uint32_t D, int8_t *out);
+int sbl_k_gather_u32(const uint32_t *ids, const int8_t *table, uint32_t T,
+                     uint32_t V, uint32_t D, int8_t *out);
 
 void sbl_k_meanpool(const int8_t *x, uint32_t T, uint32_t D, int8_t *out);
 
 void sbl_k_transpose(const int8_t *x, uint32_t R, uint32_t C, int8_t *out);
+
+/* SBLP v2 fixed-point Qwen2.5-0.5B scalar reference routines. */
+void sbl_k_rmsnorm(const int8_t *x, const int32_t *gamma, int32_t shift,
+                   int32_t eps_q16, uint32_t R, uint32_t L, int8_t *out);
+
+void sbl_k_rope_neox(const int8_t *x, const int16_t *cos_tab,
+                     const int16_t *sin_tab, uint32_t T, uint32_t H, uint32_t D,
+                     uint32_t pos_offset, int8_t *out);
+
+void sbl_k_swiglu_rq(const int8_t *gate, const int8_t *up,
+                     const int16_t *silu_lut, int32_t shift, uint32_t n,
+                     int8_t *out);
+
+void sbl_k_gqa_causal_attn(const int8_t *q, const int8_t *k, const int8_t *v,
+                           const int32_t *exp_tab, uint32_t T, uint32_t Hq,
+                           uint32_t Hkv, uint32_t D, int32_t qk_shift,
+                           int8_t *out);
+
+void sbl_k_q4g32_matmul_rq_scalar(const int8_t *a, const uint8_t *w,
+                                  const int32_t *bias, const int32_t *shift_tab,
+                                  int32_t shift, int32_t bias_shift, uint32_t M,
+                                  uint32_t N, uint32_t K, int8_t *out);
+
+void sbl_k_q8g32_matmul_rq_scalar(const int8_t *a, const uint8_t *w,
+                                  const int32_t *bias, const int32_t *shift_tab,
+                                  int32_t shift, int32_t bias_shift, uint32_t M,
+                                  uint32_t N, uint32_t K, int8_t *out);
+
+void sbl_k_q4g32_lmhead_i32_scalar(const int8_t *a_last, const uint8_t *w,
+                                   const int32_t *bias,
+                                   const int32_t *shift_tab,
+                                   const uint32_t *row_ids, int32_t shift,
+                                   int32_t bias_shift, uint32_t n_rows,
+                                   uint32_t K, int32_t *out);
+
+void sbl_k_q8g32_lmhead_i32_scalar(const int8_t *a_last, const uint8_t *w,
+                                   const int32_t *bias,
+                                   const int32_t *shift_tab,
+                                   const uint32_t *row_ids, int32_t shift,
+                                   int32_t bias_shift, uint32_t n_rows,
+                                   uint32_t K, int32_t *out);
+
+/* Optional x86-64 SIMD dispatch (compiled when SBL_ENABLE_X86_SIMD is set;
+ * guaranteed bit-identical to scalar reference above). */
+int sbl_simd_caps_available(uint64_t cpu_caps);
+void sbl_k_q4g32_matmul_rq(uint64_t cpu_caps, const int8_t *a, const uint8_t *w,
+                           const int32_t *bias, const int32_t *shift_tab,
+                           int32_t shift, int32_t bias_shift, uint32_t M,
+                           uint32_t N, uint32_t K, int8_t *out);
+void sbl_k_q8g32_matmul_rq(uint64_t cpu_caps, const int8_t *a, const uint8_t *w,
+                           const int32_t *bias, const int32_t *shift_tab,
+                           int32_t shift, int32_t bias_shift, uint32_t M,
+                           uint32_t N, uint32_t K, int8_t *out);
+void sbl_k_q4g32_lmhead_i32(uint64_t cpu_caps, const int8_t *a_last,
+                            const uint8_t *w, const int32_t *bias,
+                            const int32_t *shift_tab, const uint32_t *row_ids,
+                            int32_t shift, int32_t bias_shift, uint32_t n_rows,
+                            uint32_t K, int32_t *out);
+void sbl_k_q8g32_lmhead_i32(uint64_t cpu_caps, const int8_t *a_last,
+                            const uint8_t *w, const int32_t *bias,
+                            const int32_t *shift_tab, const uint32_t *row_ids,
+                            int32_t shift, int32_t bias_shift, uint32_t n_rows,
+                            uint32_t K, int32_t *out);
 
 #endif /* SBL_KERN_H */

@@ -17,7 +17,7 @@
 #include <stdint.h>
 
 #define SBL_PLAN_MAGIC 0x504c4253u /* "SBLP" */
-#define SBL_PLAN_VERSION 1u
+#define SBL_PLAN_VERSION 2u
 
 #define SBL_MAX_BUF 4096u
 #define SBL_MAX_OP 4096u
@@ -27,6 +27,11 @@
 /* Upper bound on any reduction length, so int32 accumulators cannot
  * overflow: 131071 * 128 * 128 < 2^31. */
 #define SBL_MAX_K 131071u
+#define SBL_GROUP_SIZE 32u
+#define SBL_Q4G32_BLK_BYTES 18u /* 16B packed u4 (w+8) + 2B int16 scale */
+#define SBL_Q8G32_BLK_BYTES 36u /* 32B int8 + 2B int16 scale + 2B int16 wsum */
+#define SBL_MAX_ATTN_SEQ 2048u
+#define SBL_MAX_HEAD_DIM 256u
 
 enum sbl_buf_kind { SBL_BUF_ARENA = 0, SBL_BUF_CONST = 1 };
 
@@ -59,6 +64,34 @@ enum sbl_opcode {
   SBL_OP_MEANPOOL = 8,
   /* out[j,i] = x[i,j]; in: x(i8 [R,C]) */
   SBL_OP_TRANSPOSE = 9,
+  /* row RMSNorm over last dim; in: x(i8 [R,L]), gamma(i32 [L]);
+   * params: p0 shift, p1 eps_q16 */
+  SBL_OP_RMSNORM = 10,
+  /* NeoX RoPE in Q1.14; in: x(i8 [T,H*D]), cos(i16 [S,D/2]), sin(i16 [S,D/2]);
+   * params: p0 H, p1 D, p2 pos_offset */
+  SBL_OP_ROPE_NEOX = 11,
+  /* fused SwiGLU: out[i] = sat8(rshift(silu_lut[gate[i]+128] * up[i], shift));
+   * in: gate(i8 [R,D]), up(i8 [R,D]), silu_lut(i16 [256]); params: p0 shift */
+  SBL_OP_SWIGLU_RQ = 12,
+  /* causal GQA attention (outer loop over kv_head);
+   * in: q(i8 [T,Hq*D]), k(i8 [T,Hkv*D]), v(i8 [T,Hkv*D]), exp_tab(i32 [256]);
+   * params: p0 Hq, p1 Hkv, p2 D, p3 qk_shift */
+  SBL_OP_GQA_CAUSAL_ATTN = 13,
+  /* group-32 symmetric int4 (stored as u4=w+8) matmul + requant to int8;
+   * in: a(i8 [M,K]), w(u8 [N,(K/32)*18]), bias(i32 [N]|none), shift(i32 [N]|none);
+   * params: p0 shift, p1 bias_shift, p2 K */
+  SBL_OP_Q4G32_MATMUL_RQ = 14,
+  /* group-32 symmetric int8 matmul + requant to int8;
+   * in: a(i8 [M,K]), w(u8 [N,(K/32)*36]), bias(i32 [N]|none), shift(i32 [N]|none);
+   * params: p0 shift, p1 bias_shift, p2 K */
+  SBL_OP_Q8G32_MATMUL_RQ = 15,
+  /* final-token LM-head matmul (Q4G32) -> int32 logits over row_ids (or all V);
+   * in: a(i8 [T,K]), w(u8 [V,(K/32)*18]), bias(i32 [V]|none),
+   *     shift(i32 [V]|none), row_ids(u32 [N_out]|none);
+   * params: p0 shift, p1 bias_shift, p2 K */
+  SBL_OP_Q4G32_LMHEAD_I32 = 16,
+  /* final-token LM-head matmul (Q8G32) -> int32 logits over row_ids (or all V) */
+  SBL_OP_Q8G32_LMHEAD_I32 = 17,
   SBL_OP_MAX_
 };
 
@@ -112,10 +145,19 @@ int sbl_plan_verify(struct sbl_plan *out, const uint8_t *plan, uint32_t plan_len
                     const uint8_t *data, uint32_t data_len, int32_t *ws,
                     uint32_t ws_words);
 
-/* Run a verified plan. Inputs are copied into the arena first. */
+/* Run a verified plan (scalar path). Inputs are copied into the arena first. */
 int sbl_plan_run(const struct sbl_plan *p, uint8_t *arena, size_t arena_size,
                  const void *in0, size_t in0_bytes, const void *in1,
                  size_t in1_bytes);
+
+/* Run a verified plan with explicit CPU caps and optional runtime K-row pruning
+ * on a final LMHEAD_I32 op (when lm_row_ids != NULL, writes lm_n_rows scores
+ * into lm_scores_out and skips evaluating unrequested vocabulary rows). */
+int sbl_plan_run_ex(const struct sbl_plan *p, uint64_t cpu_caps, uint8_t *arena,
+                    size_t arena_size, const void *in0, size_t in0_bytes,
+                    const void *in1, size_t in1_bytes,
+                    const uint32_t *lm_row_ids, uint32_t lm_n_rows,
+                    int32_t *lm_scores_out, int *lm_pruned_out);
 
 /* Element count and byte size of a buffer (verified plans only). */
 uint64_t sbl_buf_elems(const struct sbl_buf_desc *b);

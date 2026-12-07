@@ -5,14 +5,11 @@ CC ?= cc
 LIB_CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wno-sign-conversion \
              -ffreestanding -fno-builtin -fno-strict-overflow -fno-strict-aliasing \
              -fno-common -Iinclude
-# Monocypher is vendored as-is; it is not -Wconversion clean.
-MC_CFLAGS = -std=c11 -O2 -ffreestanding -fno-builtin -fno-strict-aliasing
 
-SRC = src/sbl.c src/plan.c src/kern_scalar.c src/blake2s.c src/learn.c
-MC = third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c
+SRC = src/sbl.c src/plan.c src/kern_scalar.c src/blake2s.c src/spx_b2s.c src/learn.c
 
 BUILD = build
-OBJ = $(SRC:%.c=$(BUILD)/%.o) $(MC:%.c=$(BUILD)/%.o)
+OBJ = $(SRC:%.c=$(BUILD)/%.o)
 
 TEST_CFLAGS = -std=gnu11 -O1 -g -Wall -Wextra -Iinclude \
               -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -20,20 +17,20 @@ TEST_CFLAGS = -std=gnu11 -O1 -g -Wall -Wextra -Iinclude \
 
 # Shared library for user-space callers (Guile FFI, daemons).
 shared: $(BUILD)/libsbl.so
-$(BUILD)/libsbl.so: $(SRC) $(MC)
+$(BUILD)/libsbl.so: $(SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(MC_CFLAGS) -fPIC -shared -Iinclude $(SRC) $(MC) -o $@
+	$(CC) -std=c11 -O2 -ffreestanding -fno-builtin -fno-strict-aliasing -fPIC -shared -Iinclude $(SRC) -o $@
+
+$(BUILD)/sbl-sign: tools/sbl-sign.c src/blake2s.c src/spx_b2s.c
+	@mkdir -p $(BUILD)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc $^ -o $@
 
 .PHONY: all shared test check-freestanding check-license clean
-all: $(BUILD)/libsbl.a
+all: $(BUILD)/libsbl.a $(BUILD)/sbl-sign
 
 $(BUILD)/src/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(LIB_CFLAGS) -c $< -o $@
-
-$(BUILD)/third_party/%.o: third_party/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(MC_CFLAGS) -c $< -o $@
 
 $(BUILD)/libsbl.a: $(OBJ)
 	ar rcs $@ $^
@@ -45,9 +42,6 @@ check-freestanding:
 	for f in $(SRC); do \
 	  $(CC) $(LIB_CFLAGS) -mgeneral-regs-only -c $$f -o $(BUILD)/fs/$$(basename $$f .c).o || exit 1; \
 	done
-	for f in $(MC); do \
-	  $(CC) $(MC_CFLAGS) -mgeneral-regs-only -c $$f -o $(BUILD)/fs/$$(basename $$f .c).o || exit 1; \
-	done
 	printf 'void _start(void){for(;;);}\n' > $(BUILD)/fs/start.c
 	$(CC) -ffreestanding -mgeneral-regs-only -c $(BUILD)/fs/start.c -o $(BUILD)/fs/start.o
 	$(CC) -nostdlib -static -o $(BUILD)/fs/linkcheck $(BUILD)/fs/*.o -lgcc
@@ -56,7 +50,7 @@ check-freestanding:
 check-license:
 	sh scripts/check-license.sh
 
-TEST_LIB_SRC = $(SRC) $(MC)
+TEST_LIB_SRC = $(SRC)
 
 $(BUILD)/test_unit: tests/test_unit.c src/blake2s.c src/int.h
 	@mkdir -p $(BUILD)
@@ -74,14 +68,24 @@ $(BUILD)/fuzz_verify: tests/fuzz_verify.c src/plan.c src/kern_scalar.c
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_CFLAGS) tests/fuzz_verify.c src/plan.c src/kern_scalar.c -o $@
 
-tests/data/manifest.txt: tests/gen.py tools/sblfmt.py tools/sblref.py
-	python3 tests/gen.py tests/data
+$(BUILD)/test_v2: tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_CFLAGS) -DSBL_ENABLE_X86_SIMD tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c -o $@
+
+$(BUILD)/bench_v2: tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c
+	@mkdir -p $(BUILD)
+	$(CC) -std=gnu11 -O3 -Wall -Wextra -Iinclude -DSBL_ENABLE_X86_SIMD \
+	  -fno-strict-overflow -fno-strict-aliasing tests/test_v2.c $(TEST_LIB_SRC) src/kern_x86.c -o $@
+
+tests/data/manifest.txt: $(BUILD)/sbl-sign tests/gen.py tools/sblfmt.py tools/sblref.py
+	python3 tests/gen.py tests/data $(BUILD)/sbl-sign
 
 test: all shared check-freestanding check-license tests/data/manifest.txt \
-      $(BUILD)/test_unit $(BUILD)/test_e2e $(BUILD)/test_learn $(BUILD)/fuzz_verify
+      $(BUILD)/test_unit $(BUILD)/test_e2e $(BUILD)/test_learn $(BUILD)/test_v2 $(BUILD)/fuzz_verify
 	$(BUILD)/test_unit tests/data
 	$(BUILD)/test_e2e tests/data
 	$(BUILD)/test_learn
+	$(BUILD)/test_v2
 	$(BUILD)/fuzz_verify tests/data/a.sblk 200000
 	$(BUILD)/fuzz_verify tests/data/b.sblk 200000
 

@@ -4,10 +4,11 @@
  * Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
  */
 #include "../include/sbl.h"
-#include "../third_party/monocypher/monocypher-ed25519.h"
 #include "blake2s.h"
+#include "kern.h"
 #include "pkg.h"
 #include "plan.h"
+#include "spx_b2s.h"
 
 _Static_assert(sizeof(struct sbl_pkg_hdr) == 64, "package header layout");
 
@@ -87,7 +88,7 @@ int sbl_load(sbl_model **out, const uint8_t *pkg, size_t len,
 
   if (!out || !pubkey || !model_mem.base) return SBL_E_ARG;
   *out = 0;
-  if (cpu_caps != SBL_CPU_SCALAR) return SBL_E_CPU; /* SIMD paths: later */
+  if (!sbl_simd_caps_available(cpu_caps)) return SBL_E_CPU;
   rc = read_hdr(pkg, len, &h);
   if (rc) return rc;
   ws_words = ws_words_from_hdr(pkg, &h, len);
@@ -121,9 +122,9 @@ int sbl_load(sbl_model **out, const uint8_t *pkg, size_t len,
       overlap(h.data_off, h.data_len, h.meta_off, h.meta_len))
     return SBL_E_FORMAT;
 
-  /* Signature over the BLAKE2s-256 hash of everything before it. */
+  /* Post-quantum SPHINCS+-BLAKE2s-128s signature over BLAKE2s-256(body). */
   if (sbl_blake2s(m->pkg_hash, 32, 0, 0, copy, body)) return SBL_E_FORMAT;
-  if (crypto_ed25519_check(copy + body, pubkey, m->pkg_hash, 32) != 0)
+  if (sbl_spx_verify(m->pkg_hash, 32, copy + body, pubkey) != 0)
     return SBL_E_SIG;
 
   rc = sbl_plan_verify(&m->plan, copy + h.plan_off, h.plan_len,
@@ -140,7 +141,15 @@ int sbl_load(sbl_model **out, const uint8_t *pkg, size_t len,
 }
 
 static uint32_t elem_size(uint8_t dt) {
-  return dt == SBL_I8 ? 1u : dt == SBL_U16 ? 2u : dt == SBL_I32 ? 4u : 0u;
+  switch (dt) {
+  case SBL_I8:
+  case SBL_U8: return 1u;
+  case SBL_U16:
+  case SBL_I16: return 2u;
+  case SBL_I32:
+  case SBL_U32: return 4u;
+  default: return 0u;
+  }
 }
 
 /* The caller's tensor must match the plan's input buffer exactly. */
@@ -182,15 +191,24 @@ int sbl_choose(const sbl_model *m, const sbl_tensor *context,
   if (rc) return rc;
 
   if (h->input1 == SBL_NO_BUF) {
-    /* Dual encoder: one run, then pick the requested scores. */
+    /* Dual encoder / classifier: one run, with optional runtime K-row pruning
+     * when the final op is an unpruned LMHEAD_I32. */
+    int pruned = 0;
     if (opts->option_inputs) return SBL_E_ARG;
-    rc = sbl_plan_run(p, arena, h->arena_bytes, context->data, b0, 0, 0);
-    if (rc) return rc;
     if (!opts->option_ids && opts->n_options != ob->shape[0]) return SBL_E_ARG;
-    for (uint32_t i = 0; i < opts->n_options; i++) {
-      uint32_t id = opts->option_ids ? opts->option_ids[i] : i;
-      if (id >= ob->shape[0]) return SBL_E_ARG;
-      out->scores[i] = scores[id];
+    if (opts->option_ids) {
+      for (uint32_t i = 0; i < opts->n_options; i++)
+        if (opts->option_ids[i] >= ob->shape[0]) return SBL_E_ARG;
+    }
+    rc = sbl_plan_run_ex(p, m->cpu_caps, arena, h->arena_bytes, context->data,
+                         b0, 0, 0, opts->option_ids, opts->n_options,
+                         out->scores, &pruned);
+    if (rc) return rc;
+    if (!pruned) {
+      for (uint32_t i = 0; i < opts->n_options; i++) {
+        uint32_t id = opts->option_ids ? opts->option_ids[i] : i;
+        out->scores[i] = scores[id];
+      }
     }
   } else {
     /* Cross encoder: one run per option, a single score each. */
@@ -199,8 +217,8 @@ int sbl_choose(const sbl_model *m, const sbl_tensor *context,
     for (uint32_t i = 0; i < opts->n_options; i++) {
       rc = match_input(&opts->option_inputs[i], &p->buf[h->input1], &b1);
       if (rc) return rc;
-      rc = sbl_plan_run(p, arena, h->arena_bytes, context->data, b0,
-                        opts->option_inputs[i].data, b1);
+      rc = sbl_plan_run_ex(p, m->cpu_caps, arena, h->arena_bytes, context->data,
+                           b0, opts->option_inputs[i].data, b1, 0, 0, 0, 0);
       if (rc) return rc;
       out->scores[i] = scores[0];
     }

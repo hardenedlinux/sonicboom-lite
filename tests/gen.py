@@ -5,24 +5,43 @@ import math
 import os
 import random
 import struct
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
-from cryptography.hazmat.primitives import serialization  # noqa: E402
 
 import sblfmt as F  # noqa: E402
 import sblref as R  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "tests/data"
+SIGNER = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
+    os.path.dirname(__file__), "..", "build", "sbl-sign")
 os.makedirs(OUT, exist_ok=True)
 rng = random.Random(20261130)
 
-key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-pub = key.public_key().public_bytes(serialization.Encoding.Raw,
-                                    serialization.PublicFormat.Raw)
-other = Ed25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
-sign = key.sign
+_KEY_TMP = tempfile.TemporaryDirectory()
+_SK1 = os.path.join(_KEY_TMP.name, "k1.sk")
+_PK1 = os.path.join(_KEY_TMP.name, "k1.pk")
+_SK2 = os.path.join(_KEY_TMP.name, "k2.sk")
+_PK2 = os.path.join(_KEY_TMP.name, "k2.pk")
+subprocess.run([SIGNER, "keygen", _SK1, _PK1, "--seed=" + ("11" * 48)], check=True)
+subprocess.run([SIGNER, "keygen", _SK2, _PK2, "--seed=" + ("22" * 48)], check=True)
+with open(_PK1, "rb") as _f:
+    pub = _f.read()
+
+
+def _make_signer(sk_path):
+    def _sign(h32):
+        sig_p = os.path.join(_KEY_TMP.name, "tmp.sig")
+        subprocess.run([SIGNER, "sign-hash", sk_path, h32.hex(), sig_p], check=True)
+        with open(sig_p, "rb") as sf:
+            return sf.read()
+    return _sign
+
+
+sign = _make_signer(_SK1)
+other_sign = _make_signer(_SK2)
 
 
 def ri8(n, lo=-128, hi=127):
@@ -140,7 +159,7 @@ bad = bytearray(pkg)
 bad[200] ^= 1
 wbin("bad_tamper.sblk", bytes(bad))
 manifest.append("expect bad_tamper.sblk -5")
-pk2, _ = F.finish(pa, other.sign)
+pk2, _ = F.finish(pa, other_sign)
 wbin("bad_key.sblk", pk2)
 manifest.append("expect bad_key.sblk -5")
 

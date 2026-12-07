@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+"""
+Offline Qwen2.5-0.5B safetensors (+ optional PEFT LoRA adapter) -> .sbm packer.
+
+Reads HF Qwen2.5 model.safetensors (F32/F16/BF16), optionally merges a standard
+PEFT LoRA adapter (adapter.safetensors + adapter_config.json) via
+  W = W_base + (lora_alpha / r) * (B @ A)
+in float32, quantizes weights into symmetric group-32 int4 (w_u4 = w_s4 + 8,
+18 B / 32 weights) and/or int8 (36 B / 32 weights), builds a verified SBLP v2
+plan with linear-scan static tensor_arena reuse, and signs with
+SPHINCS+-BLAKE2s-128s via build/sbl-sign.
+
+Zero torch/safetensors pip dependencies (uses Python 3 stdlib + numpy).
+
+Usage:
+  python3 tools/pack_qwen2_sbm.py \\
+    --base model.safetensors \\
+    [--adapter adapter.safetensors --adapter-config adapter_config.json] \\
+    [--save-merged merged.safetensors] \\
+    --sk boom.sk --out-prefix qwen25-0.5b \\
+    [--quant both|int4|int8] [--seq 64] [--lm-ids 2138,11798]
+"""
+
+import argparse
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sblfmt as F  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Minimal self-contained safetensors reader/writer (F32, F16, BF16)
+# ---------------------------------------------------------------------------
+
+def _bf16_bytes_to_f32(raw, shape):
+    u16 = np.frombuffer(raw, dtype="<u2").reshape(shape)
+    u32 = u16.astype(np.uint32) << 16
+    return u32.view(np.float32)
+
+
+class SafeTensorsFile:
+    def __init__(self, path):
+        self.path = path
+        with open(path, "rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            self.header = json.loads(f.read(hdr_len).decode("utf-8"))
+            self.data_off = 8 + hdr_len
+        self.keys = [k for k in self.header.keys() if k != "__metadata__"]
+
+    def has(self, name):
+        return name in self.header and name != "__metadata__"
+
+    def load_f32(self, name):
+        meta = self.header[name]
+        dtype = meta["dtype"]
+        shape = tuple(meta["shape"])
+        b0, b1 = meta["data_offsets"]
+        with open(self.path, "rb") as f:
+            f.seek(self.data_off + b0)
+            raw = f.read(b1 - b0)
+        if dtype == "F32":
+            return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
+        if dtype == "F16":
+            return np.frombuffer(raw, dtype="<f2").reshape(shape).astype(np.float32)
+        if dtype == "BF16":
+            return _bf16_bytes_to_f32(raw, shape).copy()
+        raise ValueError(f"unsupported safetensors dtype {dtype} for {name}")
+
+
+def write_safetensors_f32(path, tensors):
+    hdr = {}
+    chunks = []
+    off = 0
+    for name, arr in tensors.items():
+        a = np.ascontiguousarray(arr, dtype="<f4")
+        raw = a.tobytes()
+        hdr[name] = {
+            "dtype": "F32",
+            "shape": list(a.shape),
+            "data_offsets": [off, off + len(raw)],
+        }
+        chunks.append(raw)
+        off += len(raw)
+    hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    hdr_bytes += b" " * pad
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for c in chunks:
+            f.write(c)
+
+
+# ---------------------------------------------------------------------------
+# LoRA merge (PEFT standard: W = W_base + (alpha / r) * (B @ A))
+# ---------------------------------------------------------------------------
+
+def _find_lora_pair(adapter_st, base_name):
+    # base_name like "model.layers.0.self_attn.q_proj.weight"
+    stem = base_name[:-7] if base_name.endswith(".weight") else base_name
+    prefixes = [
+        f"base_model.model.{stem}",
+        stem,
+    ]
+    for pref in prefixes:
+        a_key = f"{pref}.lora_A.weight"
+        b_key = f"{pref}.lora_B.weight"
+        if adapter_st.has(a_key) and adapter_st.has(b_key):
+            return a_key, b_key
+    return None, None
+
+
+def load_merged_weights(base_path, adapter_path=None, adapter_cfg_path=None):
+    base_st = SafeTensorsFile(base_path)
+    adapter_st = SafeTensorsFile(adapter_path) if adapter_path else None
+    scale = 1.0
+    if adapter_st:
+        if not adapter_cfg_path:
+            raise ValueError("--adapter requires --adapter-config")
+        with open(adapter_cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        r = float(cfg["r"])
+        alpha = float(cfg["lora_alpha"])
+        scale = alpha / r
+
+    merged = {}
+    lora_hits = 0
+    for k in base_st.keys:
+        w = base_st.load_f32(k)
+        if adapter_st:
+            ak, bk = _find_lora_pair(adapter_st, k)
+            if ak and bk:
+                a = adapter_st.load_f32(ak)
+                b = adapter_st.load_f32(bk)
+                w = w + np.float32(scale) * (b @ a)
+                lora_hits += 1
+        merged[k] = w
+    if adapter_st:
+        print(f"[pack] merged {lora_hits} LoRA adapters (scale={scale:.4f})")
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Fixed-point group-32 quantizers (exact match for src/kern_scalar.c & x86)
+# ---------------------------------------------------------------------------
+
+def quantize_q4g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
+                          bias_f32=None, for_lmhead=False):
+    """Quantize [N, K] float32 matrix into Q4G32 (18 B / 32 weights, split
+    nibbles w_u4 = w_s4 + 8, per-row shared shift + per-group int16 scale_g)."""
+    N, K = w_f32.shape
+    assert K % 32 == 0, f"K={K} not divisible by 32"
+    ng = K // 32
+
+    wg = w_f32.reshape(N, ng, 32)
+    max_abs = np.max(np.abs(wg), axis=2)  # [N, ng]
+    w_step = np.where(max_abs > 1e-12, max_abs / 7.0, 1e-12)  # [N, ng]
+    q = np.clip(np.round(wg / w_step[:, :, None]), -8, 7).astype(np.int32)
+    u4 = (q + 8).astype(np.uint8)  # [N, ng, 32] in [0..15]
+
+    # Split low-16 / high-16 nibble packing matching kern_scalar.c & kern_x86.c.
+    packed_qs = (u4[:, :, :16] | (u4[:, :, 16:] << 4)).astype(np.uint8)  # [N, ng, 16]
+
+    # Effective float multiplier per group: eff_g = (act_scale * w_step) / out_scale.
+    # For LM-head int32 logits, use out_scale = 1/256 (Q8 logits).
+    eff_out = (1.0 / 256.0) if for_lmhead else out_scale
+    eff = (act_scale * w_step) / eff_out  # [N, ng]
+    row_max_eff = np.max(eff, axis=1)  # [N]
+
+    shifts = np.zeros(N, dtype=np.int32)
+    scales_i16 = np.zeros((N, ng), dtype=np.int16)
+    for n in range(N):
+        rm = float(row_max_eff[n])
+        if rm <= 1e-15:
+            shifts[n] = 15
+            continue
+        # Choose shift so max(eff) * 2^shift lands near 16384 (fits int16 comfortably).
+        sh = int(math.floor(math.log2(16384.0 / rm)))
+        sh = max(0, min(30, sh))
+        shifts[n] = sh
+        sg = np.round(eff[n] * (1 << sh))
+        scales_i16[n] = np.clip(sg, 0, 32767).astype(np.int16)
+
+    # Assemble [N, ng, 18] bytes: 16B packed_qs + 2B little-endian int16 scale_g.
+    blk = np.empty((N, ng, 18), dtype=np.uint8)
+    blk[:, :, :16] = packed_qs
+    blk[:, :, 16:18] = scales_i16.astype("<i2").view(np.uint8).reshape(N, ng, 2)
+
+    bias_i32 = None
+    bias_shift = 0
+    if bias_f32 is not None:
+        # bias_f32[n] / eff_out * 2^(shifts[n] - bias_shift) -> int32
+        b_scaled = (bias_f32 / eff_out) * np.exp2(shifts.astype(np.float64))
+        b_max = float(np.max(np.abs(b_scaled))) if N > 0 else 0.0
+        while b_max > 1.5e9 and bias_shift < 24:
+            bias_shift += 1
+            b_max /= 2.0
+        bias_i32 = np.clip(
+            np.round(b_scaled / float(1 << bias_shift)), -2147483647, 2147483647
+        ).astype("<i4")
+
+    return blk.reshape(N, ng * 18).tobytes(), bias_i32, shifts.astype("<i4"), bias_shift
+
+
+def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
+                          bias_f32=None, for_lmhead=False):
+    """Quantize [N, K] float32 matrix into Q8G32 (36 B / 32 weights: 32B int8 +
+    2B int16 scale_g + 2B int16 w_sum)."""
+    N, K = w_f32.shape
+    assert K % 32 == 0, f"K={K} not divisible by 32"
+    ng = K // 32
+
+    wg = w_f32.reshape(N, ng, 32)
+    max_abs = np.max(np.abs(wg), axis=2)
+    w_step = np.where(max_abs > 1e-12, max_abs / 127.0, 1e-12)
+    q = np.clip(np.round(wg / w_step[:, :, None]), -127, 127).astype(np.int8)
+    w_sum = np.sum(q.astype(np.int32), axis=2).astype("<i2")  # |w_sum| <= 4064
+
+    eff_out = (1.0 / 256.0) if for_lmhead else out_scale
+    eff = (act_scale * w_step) / eff_out
+    row_max_eff = np.max(eff, axis=1)
+
+    shifts = np.zeros(N, dtype=np.int32)
+    scales_i16 = np.zeros((N, ng), dtype=np.int16)
+    for n in range(N):
+        rm = float(row_max_eff[n])
+        if rm <= 1e-15:
+            shifts[n] = 15
+            continue
+        sh = int(math.floor(math.log2(16384.0 / rm)))
+        sh = max(0, min(30, sh))
+        shifts[n] = sh
+        sg = np.round(eff[n] * (1 << sh))
+        scales_i16[n] = np.clip(sg, 0, 32767).astype(np.int16)
+
+    blk = np.empty((N, ng, 36), dtype=np.uint8)
+    blk[:, :, :32] = q.view(np.uint8)
+    blk[:, :, 32:34] = scales_i16.astype("<i2").view(np.uint8).reshape(N, ng, 2)
+    blk[:, :, 34:36] = w_sum.view(np.uint8).reshape(N, ng, 2)
+
+    bias_i32 = None
+    bias_shift = 0
+    if bias_f32 is not None:
+        b_scaled = (bias_f32 / eff_out) * np.exp2(shifts.astype(np.float64))
+        b_max = float(np.max(np.abs(b_scaled))) if N > 0 else 0.0
+        while b_max > 1.5e9 and bias_shift < 24:
+            bias_shift += 1
+            b_max /= 2.0
+        bias_i32 = np.clip(
+            np.round(b_scaled / float(1 << bias_shift)), -2147483647, 2147483647
+        ).astype("<i4")
+
+    return blk.reshape(N, ng * 36).tobytes(), bias_i32, shifts.astype("<i4"), bias_shift
+
+
+def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=1000000.0):
+    """Build an SBLP v2 Plan for Qwen2-architecture safetensors weights."""
+    emb_f32 = weights["model.embed_tokens.weight"]
+    V, H = emb_f32.shape
+
+    # Infer layer count, heads, FFN width from weight shapes.
+    n_layers = 0
+    while f"model.layers.{n_layers}.self_attn.q_proj.weight" in weights:
+        n_layers += 1
+    assert n_layers > 0, "no model.layers.0.self_attn.q_proj.weight found"
+
+    kv_dim = weights["model.layers.0.self_attn.k_proj.weight"].shape[0]
+    ffn = weights["model.layers.0.mlp.gate_proj.weight"].shape[0]
+    # Qwen2.5-0.5B: H=896, kv_dim=128 -> head_dim=64, Hq=14, Hkv=2.
+    head_dim = 64 if (H % 64 == 0 and kv_dim % 64 == 0) else min(kv_dim, H)
+    hq = H // head_dim
+    hkv = kv_dim // head_dim
+
+    is_q4 = quant_mode == "int4"
+    qfn = quantize_q4g32_matrix if is_q4 else quantize_q8g32_matrix
+    op_mm = "Q4G32_MATMUL_RQ" if is_q4 else "Q8G32_MATMUL_RQ"
+    op_lm = "Q4G32_LMHEAD_I32" if is_q4 else "Q8G32_LMHEAD_I32"
+    blk_bytes = 18 if is_q4 else 36
+
+    p = F.Plan()
+    ids_buf = p.arena_buf(F.U32, [seq_len])
+    p.input0 = ids_buf.id
+
+    # Quantize token embedding table to int8 (scale 1/32).
+    emb_scale = float(np.max(np.abs(emb_f32))) / 127.0 if emb_f32.size else 1.0
+    emb_scale = max(emb_scale, 1e-6)
+    emb_i8 = np.clip(np.round(emb_f32 / emb_scale), -128, 127).astype(np.int8)
+    emb_const = p.const_bytes(F.I8, [V, H], emb_i8.tobytes())
+    x = p.op("GATHER", [ids_buf, emb_const], p.arena_buf(F.I8, [seq_len, H]))
+
+    # Shared tables: RoPE cos/sin (Q1.14), SiLU int16 LUT (scale 1/32 -> Q10),
+    # and causal softmax exp LUT.
+    half = head_dim // 2
+    inv_freq = np.array(
+        [rope_theta ** (-2.0 * i / head_dim) for i in range(half)], dtype=np.float64
+    )
+    pos = np.arange(seq_len, dtype=np.float64)[:, None]
+    ang = pos * inv_freq[None, :]
+    cos_i16 = np.clip(np.round(np.cos(ang) * 16384.0), -32768, 32767).astype("<i2")
+    sin_i16 = np.clip(np.round(np.sin(ang) * 16384.0), -32768, 32767).astype("<i2")
+    cos_c = p.const_bytes(F.I16, [seq_len, half], cos_i16.tobytes())
+    sin_c = p.const_bytes(F.I16, [seq_len, half], sin_i16.tobytes())
+
+    # SiLU LUT: input gate int8 represents gate/16.0 in [-8, +8]; output Q8.
+    silu_vals = []
+    for i in range(256):
+        xf = (i - 128) / 16.0
+        yv = xf / (1.0 + math.exp(-xf))
+        silu_vals.append(max(-32768, min(32767, int(round(yv * 256.0)))))
+    silu_c = p.const_buf(F.I16, [256], silu_vals)
+
+    exp_vals = [max(1, int(round(65536.0 * math.exp(-i / 16.0)))) for i in range(256)]
+    exp_c = p.const_buf(F.I32, [256], exp_vals)
+
+    def add_rmsnorm(inp, g_f32):
+        # nq is Q7 (d/rms * 128); gamma_q = round(gamma * 2048); shift=13 -> int8.
+        g_i32 = np.clip(np.round(g_f32 * 2048.0), -(1 << 23), (1 << 23)).astype("<i4")
+        gc = p.const_bytes(F.I32, [len(g_i32)], g_i32.tobytes())
+        return p.op("RMSNORM", [inp, gc], p.arena_buf(F.I8, list(inp.shape)), [13, 1])
+
+    def add_linear(inp, w_name, b_name=None):
+        wf = weights[w_name]
+        bf = weights[b_name] if (b_name and b_name in weights) else None
+        N, K = wf.shape
+        wb, bi32, sh, bsh = qfn(wf, act_scale=1.0 / 16.0, out_scale=1.0 / 16.0, bias_f32=bf)
+        wc = p.const_bytes(F.U8, [N, (K // 32) * blk_bytes], wb)
+        bc = p.const_bytes(F.I32, [N], bi32.tobytes()) if bi32 is not None else None
+        sc = p.const_bytes(F.I32, [N], sh.tobytes())
+        return p.op(op_mm, [inp, wc, bc, sc], p.arena_buf(F.I8, [seq_len, N]), [0, bsh, K])
+
+    for l in range(n_layers):
+        pref = f"model.layers.{l}"
+        xn = add_rmsnorm(x, weights[f"{pref}.input_layernorm.weight"])
+        q = add_linear(xn, f"{pref}.self_attn.q_proj.weight", f"{pref}.self_attn.q_proj.bias")
+        k = add_linear(xn, f"{pref}.self_attn.k_proj.weight", f"{pref}.self_attn.k_proj.bias")
+        v = add_linear(xn, f"{pref}.self_attn.v_proj.weight", f"{pref}.self_attn.v_proj.bias")
+        qr = p.op("ROPE_NEOX", [q, cos_c, sin_c], p.arena_buf(F.I8, [seq_len, H]), [hq, head_dim, 0])
+        kr = p.op("ROPE_NEOX", [k, cos_c, sin_c], p.arena_buf(F.I8, [seq_len, kv_dim]), [hkv, head_dim, 0])
+        att = p.op("GQA_CAUSAL_ATTN", [qr, kr, v, exp_c], p.arena_buf(F.I8, [seq_len, H]), [hq, hkv, head_dim, 7])
+        o = add_linear(att, f"{pref}.self_attn.o_proj.weight")
+        x = p.op("ADD_RQ", [x, o], p.arena_buf(F.I8, [seq_len, H]), [1, 1, 1])
+
+        xn2 = add_rmsnorm(x, weights[f"{pref}.post_attention_layernorm.weight"])
+        gate = add_linear(xn2, f"{pref}.mlp.gate_proj.weight")
+        up = add_linear(xn2, f"{pref}.mlp.up_proj.weight")
+        sw = p.op("SWIGLU_RQ", [gate, up, silu_c], p.arena_buf(F.I8, [seq_len, ffn]), [8])
+        down = add_linear(sw, f"{pref}.mlp.down_proj.weight")
+        x = p.op("ADD_RQ", [x, down], p.arena_buf(F.I8, [seq_len, H]), [1, 1, 1])
+
+    x_final = add_rmsnorm(x, weights["model.norm.weight"])
+    lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
+    wb, bi32, sh, bsh = qfn(lm_w, act_scale=1.0 / 16.0, for_lmhead=True)
+    lm_wc = p.const_bytes(F.U8, [V, (H // 32) * blk_bytes], wb)
+    lm_sc = p.const_bytes(F.I32, [V], sh.tobytes())
+    if lm_ids:
+        rids_c = p.const_buf(F.U32, [len(lm_ids)], lm_ids)
+        n_out = len(lm_ids)
+    else:
+        rids_c = None
+        n_out = V
+    logits = p.op(op_lm, [x_final, lm_wc, None, lm_sc, rids_c], p.arena_buf(F.I32, [n_out]), [0, bsh, H])
+    p.output = logits.id
+
+    arena_bytes = p.pack_arena()
+    print(
+        f"[pack] {quant_mode}: layers={n_layers} H={H} FFN={ffn} V={V} seq={seq_len} "
+        f"ops={len(p.ops)} bufs={len(p.bufs)} arena={arena_bytes/1024:.1f} KiB "
+        f"weights={len(p.data)/(1024*1024):.2f} MiB"
+    )
+    return p
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pack HF Qwen2 safetensors (+ LoRA) into signed .sbm")
+    ap.add_argument("--base", required=True, help="Base HF model.safetensors")
+    ap.add_argument("--adapter", default="", help="Optional PEFT adapter.safetensors (F32)")
+    ap.add_argument("--adapter-config", default="", help="Optional PEFT adapter_config.json")
+    ap.add_argument("--save-merged", default="", help="Optional output path for merged F32 safetensors")
+    ap.add_argument("--sk", required=True, help="64-byte SPHINCS+-BLAKE2s-128s secret key")
+    ap.add_argument("--signer", default=os.path.join(os.path.dirname(__file__), "..", "build", "sbl-sign"),
+                    help="Path to sbl-sign binary")
+    ap.add_argument("--out-prefix", required=True, help="Output prefix (emits <prefix>-i4.sbm / -i8.sbm)")
+    ap.add_argument("--quant", choices=["both", "int4", "int8"], default="both")
+    ap.add_argument("--seq", type=int, default=64, help="Fixed input token sequence length")
+    ap.add_argument("--lm-ids", default="", help="Optional comma-separated static candidate token IDs")
+    args = ap.parse_args()
+
+    lm_ids = [int(x) for x in args.lm_ids.split(",") if x.strip()] if args.lm_ids else None
+    merged = load_merged_weights(args.base, args.adapter or None, args.adapter_config or None)
+    if args.save_merged:
+        write_safetensors_f32(args.save_merged, merged)
+        print(f"[pack] saved merged F32 safetensors: {args.save_merged}")
+
+    with tempfile.TemporaryDirectory() as td:
+        def sign_fn(h32):
+            sig_p = os.path.join(td, "sig.bin")
+            subprocess.run([args.signer, "sign-hash", args.sk, h32.hex(), sig_p], check=True)
+            with open(sig_p, "rb") as sf:
+                return sf.read()
+
+        modes = ["int4", "int8"] if args.quant == "both" else [args.quant]
+        for mode in modes:
+            suffix = "i4" if mode == "int4" else "i8"
+            plan = build_qwen2_plan(merged, args.seq, mode, lm_ids=lm_ids)
+            pkg, h = F.finish(plan, sign_fn)
+            out_path = f"{args.out_prefix}-{suffix}.sbm"
+            with open(out_path, "wb") as f:
+                f.write(pkg)
+            print(f"[pack] wrote {out_path} ({len(pkg)/(1024*1024):.2f} MiB, blake2s={h.hex()[:16]}...)")
+
+
+if __name__ == "__main__":
+    main()

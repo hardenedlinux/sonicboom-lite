@@ -13,13 +13,10 @@ done
 if grep -rnE '#include *[<"](sonicboom|boom)/' include src tests; then
   echo "sbl must not include SonicBoom headers"; bad=1
 fi
-for f in $(find third_party -type f); do
-  case "$f" in
-    third_party/monocypher/monocypher.c|third_party/monocypher/monocypher.h|\
-    third_party/monocypher/monocypher-ed25519.c|third_party/monocypher/monocypher-ed25519.h|\
-    third_party/monocypher/LICENCE.md|third_party/monocypher/UPSTREAM) ;;
-    *) echo "third-party file not whitelisted: $f"; bad=1 ;;
-  esac
-done
+if [ -d third_party ]; then
+  for f in $(find third_party -type f); do
+    echo "third-party file not whitelisted: $f"; bad=1
+  done
+fi
 [ $bad -eq 0 ] && echo "license: OK"
 exit $bad

@@ -580,7 +580,11 @@ static inline int32_t row_max_exp(const int32_t *erow, uint32_t ng, int per_grp)
 
 static inline int64_t grp_term(int32_t dot32, int32_t scale_g, unsigned dsh) {
   int64_t p = (int64_t)dot32 * (int64_t)scale_g;
-  return (dsh == 0u) ? p : sbl_rshift_round(p, dsh);
+  uint64_t mask = (p < 0) ? ~0ull : 0ull;
+  uint64_t ax = ((uint64_t)p ^ mask) - mask;
+  uint64_t half = dsh ? (1ull << (dsh - 1u)) : 0ull;
+  uint64_t r = (ax + half) >> dsh;
+  return (int64_t)((r ^ mask) - mask);
 }
 
 static inline unsigned grp_dsh(const int32_t *erow, uint32_t g, int per_grp,

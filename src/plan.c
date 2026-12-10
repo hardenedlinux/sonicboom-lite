@@ -203,11 +203,22 @@ static int check_qg32_matmul(const struct sbl_plan *p, uint32_t n_buf,
   }
 
   if (!is_lmhead) {
-    if (!IS(out, SBL_I8) || last_dim(BUF(out)) != N || rows(BUF(out)) != M)
-      return -1;
+    uint32_t aexp = (o->n_in == 5) ? o->in[4] : SBL_NO_BUF;
+    if (aexp != SBL_NO_BUF) {
+      int ok_row = (BUF(aexp)->rank == 1 && BUF(aexp)->shape[0] == M);
+      int ok_grp = (BUF(aexp)->rank == 2 && BUF(aexp)->shape[0] == M &&
+                    BUF(aexp)->shape[1] == n_groups);
+      if (!IS(aexp, SBL_I32) || (!ok_row && !ok_grp)) return -1;
+      if (!IS(out, SBL_I8) && !IS(out, SBL_I16) && !IS(out, SBL_I32))
+        return -1;
+    } else {
+      if (!IS(out, SBL_I8)) return -1;
+    }
+    if (last_dim(BUF(out)) != N || rows(BUF(out)) != M) return -1;
     *cost += (uint64_t)M * N * K;
   } else {
     uint32_t rids = o->in[4], n_out;
+    uint32_t aexp = (o->n_in == 6) ? o->in[5] : SBL_NO_BUF;
     if (!IS(out, SBL_I32) || BUF(out)->rank != 1) return -1;
     n_out = BUF(out)->shape[0];
     if (rids != SBL_NO_BUF) {
@@ -217,6 +228,12 @@ static int check_qg32_matmul(const struct sbl_plan *p, uint32_t n_buf,
       if (check_u32_lt(p, rids, n_buf, n_out, N)) return -1;
     } else if (n_out != N) {
       return -1;
+    }
+    if (aexp != SBL_NO_BUF) {
+      int ok_row = (BUF(aexp)->rank == 1 && BUF(aexp)->shape[0] == M);
+      int ok_grp = (BUF(aexp)->rank == 2 && BUF(aexp)->shape[0] == M &&
+                    BUF(aexp)->shape[1] == n_groups);
+      if (!IS(aexp, SBL_I32) || (!ok_row && !ok_grp)) return -1;
     }
     *cost += (uint64_t)n_out * K;
   }
@@ -235,8 +252,9 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
     return check_matmul(p, n_buf, o, 0, cost);
   case SBL_OP_ADD_RQ: {
     uint32_t y = o->in[1];
-    if (o->n_in != 2 || !IS(x, SBL_I8) || !IS(y, SBL_I8) || !IS(out, SBL_I8))
-      return -1;
+    int ok_i8 = IS(x, SBL_I8) && IS(y, SBL_I8) && IS(out, SBL_I8);
+    int ok_i32 = IS(x, SBL_I32) && IS(y, SBL_I32) && IS(out, SBL_I32);
+    if (o->n_in != 2 || (!ok_i8 && !ok_i32)) return -1;
     if (!same_shape(BUF(x), BUF(y)) || !same_shape(BUF(x), BUF(out))) return -1;
     if (o->p[2] < 0 || o->p[2] > 62) return -1;
     *cost += sbl_buf_elems(BUF(x));
@@ -280,9 +298,14 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   }
   case SBL_OP_GATHER: {
     uint32_t t = o->in[1];
-    if (o->n_in != 2 || (!IS(x, SBL_U16) && !IS(x, SBL_U32)) ||
-        !IS(t, SBL_I8) || !IS(out, SBL_I8))
-      return -1;
+    int ok_i8 = (IS(x, SBL_U16) || IS(x, SBL_U32)) && IS(out, SBL_I8);
+    int ok_i32 = IS(x, SBL_U32) && IS(out, SBL_I32);
+    if (o->n_in != 2 || !IS(t, SBL_I8) || (!ok_i8 && !ok_i32)) return -1;
+    if (ok_i32) {
+      if (o->p[0] < -(1 << 24) || o->p[0] > (1 << 24) || o->p[1] < 0 ||
+          o->p[1] > 30)
+        return -1;
+    }
     if (BUF(x)->rank != 1 || BUF(t)->rank != 2 || BUF(out)->rank != 2) return -1;
     if (BUF(out)->shape[0] != BUF(x)->shape[0] ||
         BUF(out)->shape[1] != BUF(t)->shape[1])
@@ -307,15 +330,16 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
     return 0;
   case SBL_OP_RMSNORM: {
     uint32_t g = o->in[1], L;
-    if (o->n_in != 2 || !IS(x, SBL_I8) || !IS(out, SBL_I8) || !IS(g, SBL_I32))
-      return -1;
+    int ok_i8 = IS(x, SBL_I8) && IS(out, SBL_I8);
+    int ok_i32 = IS(x, SBL_I32) && IS(out, SBL_I32);
+    if (o->n_in != 2 || (!ok_i8 && !ok_i32) || !IS(g, SBL_I32)) return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     L = last_dim(BUF(x));
     if (L == 0 || L > 65535u || !is_const(p, g, n_buf) ||
         sbl_buf_elems(BUF(g)) != L)
       return -1;
     if (check_i32_range(p, g, n_buf, L, -(1 << 24), (1 << 24))) return -1;
-    if (o->p[0] < 0 || o->p[0] > 62 || o->p[1] < 0 || o->p[1] > (1 << 20))
+    if (o->p[0] < 0 || o->p[0] > 62 || o->p[1] < 0 || o->p[1] > (1 << 24))
       return -1;
     *cost += 2 * sbl_buf_elems(BUF(x));
     return 0;
@@ -323,7 +347,9 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   case SBL_OP_ROPE_NEOX: {
     uint32_t ct = o->in[1], st = o->in[2];
     uint32_t T, H, D, pos_off;
-    if (o->n_in != 3 || !IS(x, SBL_I8) || !IS(out, SBL_I8) || !IS(ct, SBL_I16) ||
+    int ok_i8 = IS(x, SBL_I8) && IS(out, SBL_I8);
+    int ok_i16 = IS(x, SBL_I16) && IS(out, SBL_I16);
+    if (o->n_in != 3 || (!ok_i8 && !ok_i16) || !IS(ct, SBL_I16) ||
         !IS(st, SBL_I16))
       return -1;
     if (BUF(x)->rank != 2 || !same_shape(BUF(x), BUF(out))) return -1;
@@ -345,9 +371,9 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   }
   case SBL_OP_SWIGLU_RQ: {
     uint32_t up = o->in[1], lut = o->in[2];
-    if (o->n_in != 3 || !IS(x, SBL_I8) || !IS(up, SBL_I8) || !IS(out, SBL_I8) ||
-        !IS(lut, SBL_I16))
-      return -1;
+    int ok_i8 = IS(x, SBL_I8) && IS(up, SBL_I8) && IS(out, SBL_I8);
+    int ok_i16 = IS(x, SBL_I16) && IS(up, SBL_I16) && IS(out, SBL_I32);
+    if (o->n_in != 3 || (!ok_i8 && !ok_i16) || !IS(lut, SBL_I16)) return -1;
     if (!same_shape(BUF(x), BUF(up)) || !same_shape(BUF(x), BUF(out))) return -1;
     if (!is_const(p, lut, n_buf) || sbl_buf_elems(BUF(lut)) != 256u) return -1;
     if (o->p[0] < 0 || o->p[0] > 62) return -1;
@@ -357,9 +383,11 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   case SBL_OP_GQA_CAUSAL_ATTN: {
     uint32_t kb = o->in[1], vb = o->in[2], et = o->in[3];
     uint32_t T, Hq, Hkv, D;
-    if (o->n_in != 4 || !IS(x, SBL_I8) || !IS(kb, SBL_I8) || !IS(vb, SBL_I8) ||
-        !IS(et, SBL_I32) || !IS(out, SBL_I8))
-      return -1;
+    int ok_i8 = IS(x, SBL_I8) && IS(kb, SBL_I8) && IS(vb, SBL_I8) &&
+                IS(out, SBL_I8);
+    int ok_i16 = IS(x, SBL_I16) && IS(kb, SBL_I16) && IS(vb, SBL_I16) &&
+                 IS(out, SBL_I16);
+    if (o->n_in != 4 || (!ok_i8 && !ok_i16) || !IS(et, SBL_I32)) return -1;
     if (BUF(x)->rank != 2 || BUF(kb)->rank != 2 || BUF(vb)->rank != 2 ||
         !same_shape(BUF(x), BUF(out)) || !same_shape(BUF(kb), BUF(vb)))
       return -1;
@@ -381,17 +409,55 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
     return 0;
   }
   case SBL_OP_Q4G32_MATMUL_RQ:
-    if (o->n_in != 4) return -1;
+    if (o->n_in != 4 && o->n_in != 5) return -1;
     return check_qg32_matmul(p, n_buf, o, SBL_Q4G32_BLK_BYTES, 0, cost);
   case SBL_OP_Q8G32_MATMUL_RQ:
-    if (o->n_in != 4) return -1;
+    if (o->n_in != 4 && o->n_in != 5) return -1;
     return check_qg32_matmul(p, n_buf, o, SBL_Q8G32_BLK_BYTES, 0, cost);
   case SBL_OP_Q4G32_LMHEAD_I32:
-    if (o->n_in != 5) return -1;
+    if (o->n_in != 5 && o->n_in != 6) return -1;
     return check_qg32_matmul(p, n_buf, o, SBL_Q4G32_BLK_BYTES, 1, cost);
   case SBL_OP_Q8G32_LMHEAD_I32:
-    if (o->n_in != 5) return -1;
+    if (o->n_in != 5 && o->n_in != 6) return -1;
     return check_qg32_matmul(p, n_buf, o, SBL_Q8G32_BLK_BYTES, 1, cost);
+  case SBL_OP_ROW_EXP: {
+    uint64_t R;
+    uint32_t L;
+    int ok_row, ok_grp;
+    if (o->n_in != 1 || (!IS(x, SBL_I16) && !IS(x, SBL_I32)) ||
+        !IS(out, SBL_I32))
+      return -1;
+    R = rows(BUF(x));
+    L = last_dim(BUF(x));
+    if (R == 0 || R > UINT32_MAX || L == 0) return -1;
+    ok_row = (BUF(out)->rank == 1 && BUF(out)->shape[0] == (uint32_t)R);
+    ok_grp = (BUF(out)->rank == 2 && BUF(out)->shape[0] == (uint32_t)R &&
+              (L % SBL_GROUP_SIZE) == 0u &&
+              BUF(out)->shape[1] == L / SBL_GROUP_SIZE);
+    if (!ok_row && !ok_grp) return -1;
+    if (o->p[0] < -24 || o->p[1] > 30 || o->p[0] > o->p[1]) return -1;
+    *cost += sbl_buf_elems(BUF(x));
+    return 0;
+  }
+  case SBL_OP_ROW_QUANT_I8: {
+    uint32_t e = o->in[1], L;
+    uint64_t R;
+    int ok_row, ok_grp;
+    if (o->n_in != 2 || (!IS(x, SBL_I16) && !IS(x, SBL_I32)) ||
+        !IS(e, SBL_I32) || !IS(out, SBL_I8))
+      return -1;
+    if (!same_shape(BUF(x), BUF(out))) return -1;
+    R = rows(BUF(x));
+    L = last_dim(BUF(x));
+    if (R == 0 || R > UINT32_MAX || L == 0) return -1;
+    ok_row = (BUF(e)->rank == 1 && BUF(e)->shape[0] == (uint32_t)R);
+    ok_grp = (BUF(e)->rank == 2 && BUF(e)->shape[0] == (uint32_t)R &&
+              (L % SBL_GROUP_SIZE) == 0u &&
+              BUF(e)->shape[1] == L / SBL_GROUP_SIZE);
+    if (!ok_row && !ok_grp) return -1;
+    *cost += sbl_buf_elems(BUF(x));
+    return 0;
+  }
   default:
     return -1;
   }
@@ -592,9 +658,15 @@ int sbl_plan_run_ex(const struct sbl_plan *p, uint64_t cpu_caps, uint8_t *arena,
       break;
     }
     case SBL_OP_ADD_RQ:
-      sbl_k_add_rq(xi8, (const int8_t *)(const void *)PTR(o->in[1]), o->p[0],
-                   o->p[1], o->p[2], (uint32_t)sbl_buf_elems(x),
-                   (int8_t *)(void *)APTR(o->out));
+      if (x->dtype == SBL_I32)
+        sbl_k_add_rq_i32((const int32_t *)(const void *)PTR(o->in[0]),
+                         (const int32_t *)(const void *)PTR(o->in[1]), o->p[0],
+                         o->p[1], o->p[2], (uint32_t)sbl_buf_elems(x),
+                         (int32_t *)(void *)APTR(o->out));
+      else
+        sbl_k_add_rq(xi8, (const int8_t *)(const void *)PTR(o->in[1]), o->p[0],
+                     o->p[1], o->p[2], (uint32_t)sbl_buf_elems(x),
+                     (int8_t *)(void *)APTR(o->out));
       break;
     case SBL_OP_LUT8:
       sbl_k_lut8(xi8, (const int8_t *)(const void *)PTR(o->in[1]),
@@ -611,16 +683,23 @@ int sbl_plan_run_ex(const struct sbl_plan *p, uint64_t cpu_caps, uint8_t *arena,
       break;
     case SBL_OP_GATHER: {
       const struct sbl_buf_desc *t = BUF(o->in[1]);
-      int rc = (x->dtype == SBL_U32)
-                   ? sbl_k_gather_u32(
-                         (const uint32_t *)(const void *)PTR(o->in[0]),
-                         (const int8_t *)(const void *)PTR(o->in[1]),
-                         x->shape[0], t->shape[0], t->shape[1],
-                         (int8_t *)(void *)APTR(o->out))
-                   : sbl_k_gather((const uint16_t *)(const void *)PTR(o->in[0]),
-                                  (const int8_t *)(const void *)PTR(o->in[1]),
-                                  x->shape[0], t->shape[0], t->shape[1],
-                                  (int8_t *)(void *)APTR(o->out));
+      int rc;
+      if (y->dtype == SBL_I32)
+        rc = sbl_k_gather_u32_i32(
+            (const uint32_t *)(const void *)PTR(o->in[0]),
+            (const int8_t *)(const void *)PTR(o->in[1]), x->shape[0],
+            t->shape[0], t->shape[1], o->p[0], o->p[1],
+            (int32_t *)(void *)APTR(o->out));
+      else if (x->dtype == SBL_U32)
+        rc = sbl_k_gather_u32(
+            (const uint32_t *)(const void *)PTR(o->in[0]),
+            (const int8_t *)(const void *)PTR(o->in[1]), x->shape[0],
+            t->shape[0], t->shape[1], (int8_t *)(void *)APTR(o->out));
+      else
+        rc = sbl_k_gather((const uint16_t *)(const void *)PTR(o->in[0]),
+                          (const int8_t *)(const void *)PTR(o->in[1]),
+                          x->shape[0], t->shape[0], t->shape[1],
+                          (int8_t *)(void *)APTR(o->out));
       if (rc) return SBL_E_INPUT;
       break;
     }
@@ -633,40 +712,81 @@ int sbl_plan_run_ex(const struct sbl_plan *p, uint64_t cpu_caps, uint8_t *arena,
                       (int8_t *)(void *)APTR(o->out));
       break;
     case SBL_OP_RMSNORM:
-      sbl_k_rmsnorm(xi8, OPT32(o->in[1]), o->p[0], o->p[1], (uint32_t)rows(x),
-                    last_dim(x), (int8_t *)(void *)APTR(o->out));
+      if (x->dtype == SBL_I32)
+        sbl_k_rmsnorm_i32((const int32_t *)(const void *)PTR(o->in[0]),
+                          OPT32(o->in[1]), o->p[0], o->p[1], (uint32_t)rows(x),
+                          last_dim(x), (int32_t *)(void *)APTR(o->out));
+      else
+        sbl_k_rmsnorm(xi8, OPT32(o->in[1]), o->p[0], o->p[1], (uint32_t)rows(x),
+                      last_dim(x), (int8_t *)(void *)APTR(o->out));
       break;
     case SBL_OP_ROPE_NEOX:
-      sbl_k_rope_neox(xi8, (const int16_t *)(const void *)PTR(o->in[1]),
-                      (const int16_t *)(const void *)PTR(o->in[2]), x->shape[0],
-                      (uint32_t)o->p[0], (uint32_t)o->p[1], (uint32_t)o->p[2],
-                      (int8_t *)(void *)APTR(o->out));
+      if (x->dtype == SBL_I16)
+        sbl_k_rope_neox_i16((const int16_t *)(const void *)PTR(o->in[0]),
+                            (const int16_t *)(const void *)PTR(o->in[1]),
+                            (const int16_t *)(const void *)PTR(o->in[2]),
+                            x->shape[0], (uint32_t)o->p[0], (uint32_t)o->p[1],
+                            (uint32_t)o->p[2], (int16_t *)(void *)APTR(o->out));
+      else
+        sbl_k_rope_neox(xi8, (const int16_t *)(const void *)PTR(o->in[1]),
+                        (const int16_t *)(const void *)PTR(o->in[2]),
+                        x->shape[0], (uint32_t)o->p[0], (uint32_t)o->p[1],
+                        (uint32_t)o->p[2], (int8_t *)(void *)APTR(o->out));
       break;
     case SBL_OP_SWIGLU_RQ:
-      sbl_k_swiglu_rq(xi8, (const int8_t *)(const void *)PTR(o->in[1]),
-                      (const int16_t *)(const void *)PTR(o->in[2]), o->p[0],
-                      (uint32_t)sbl_buf_elems(x),
-                      (int8_t *)(void *)APTR(o->out));
+      if (x->dtype == SBL_I16)
+        sbl_k_swiglu_i16_to_i32((const int16_t *)(const void *)PTR(o->in[0]),
+                                (const int16_t *)(const void *)PTR(o->in[1]),
+                                (const int16_t *)(const void *)PTR(o->in[2]),
+                                o->p[0], (uint32_t)sbl_buf_elems(x),
+                                (int32_t *)(void *)APTR(o->out));
+      else
+        sbl_k_swiglu_rq(xi8, (const int8_t *)(const void *)PTR(o->in[1]),
+                        (const int16_t *)(const void *)PTR(o->in[2]), o->p[0],
+                        (uint32_t)sbl_buf_elems(x),
+                        (int8_t *)(void *)APTR(o->out));
       break;
     case SBL_OP_GQA_CAUSAL_ATTN:
-      sbl_k_gqa_causal_attn(xi8, (const int8_t *)(const void *)PTR(o->in[1]),
-                            (const int8_t *)(const void *)PTR(o->in[2]),
-                            OPT32(o->in[3]), x->shape[0], (uint32_t)o->p[0],
-                            (uint32_t)o->p[1], (uint32_t)o->p[2], o->p[3],
-                            (int8_t *)(void *)APTR(o->out));
+      if (x->dtype == SBL_I16)
+        sbl_k_gqa_causal_attn_i16((const int16_t *)(const void *)PTR(o->in[0]),
+                                  (const int16_t *)(const void *)PTR(o->in[1]),
+                                  (const int16_t *)(const void *)PTR(o->in[2]),
+                                  OPT32(o->in[3]), x->shape[0],
+                                  (uint32_t)o->p[0], (uint32_t)o->p[1],
+                                  (uint32_t)o->p[2], o->p[3],
+                                  (int16_t *)(void *)APTR(o->out));
+      else
+        sbl_k_gqa_causal_attn(xi8, (const int8_t *)(const void *)PTR(o->in[1]),
+                              (const int8_t *)(const void *)PTR(o->in[2]),
+                              OPT32(o->in[3]), x->shape[0], (uint32_t)o->p[0],
+                              (uint32_t)o->p[1], (uint32_t)o->p[2], o->p[3],
+                              (int8_t *)(void *)APTR(o->out));
       break;
     case SBL_OP_Q4G32_MATMUL_RQ:
     case SBL_OP_Q8G32_MATMUL_RQ: {
       const struct sbl_buf_desc *w = BUF(o->in[1]);
       uint32_t K = (uint32_t)o->p[2], N = w->shape[0], M = (uint32_t)rows(x);
-      if (o->opcode == SBL_OP_Q4G32_MATMUL_RQ)
-        sbl_k_q4g32_matmul_rq(cpu_caps, xi8, PTR(o->in[1]), OPT32(o->in[2]),
-                              OPT32(o->in[3]), o->p[0], o->p[1], M, N, K,
-                              (int8_t *)(void *)APTR(o->out));
-      else
-        sbl_k_q8g32_matmul_rq(cpu_caps, xi8, PTR(o->in[1]), OPT32(o->in[2]),
-                              OPT32(o->in[3]), o->p[0], o->p[1], M, N, K,
-                              (int8_t *)(void *)APTR(o->out));
+      const int32_t *aexp = (o->n_in == 5) ? OPT32(o->in[4]) : (const int32_t *)0;
+      if (aexp != 0) {
+        int per_grp = (BUF(o->in[4])->rank == 2);
+        if (o->opcode == SBL_OP_Q4G32_MATMUL_RQ)
+          sbl_k_q4g32_matmul_dyn(cpu_caps, xi8, PTR(o->in[1]), OPT32(o->in[2]),
+                                 OPT32(o->in[3]), aexp, per_grp, o->p[0], M, N,
+                                 K, y->dtype, (void *)APTR(o->out));
+        else
+          sbl_k_q8g32_matmul_dyn(cpu_caps, xi8, PTR(o->in[1]), OPT32(o->in[2]),
+                                 OPT32(o->in[3]), aexp, per_grp, o->p[0], M, N,
+                                 K, y->dtype, (void *)APTR(o->out));
+      } else {
+        if (o->opcode == SBL_OP_Q4G32_MATMUL_RQ)
+          sbl_k_q4g32_matmul_rq(cpu_caps, xi8, PTR(o->in[1]), OPT32(o->in[2]),
+                                OPT32(o->in[3]), o->p[0], o->p[1], M, N, K,
+                                (int8_t *)(void *)APTR(o->out));
+        else
+          sbl_k_q8g32_matmul_rq(cpu_caps, xi8, PTR(o->in[1]), OPT32(o->in[2]),
+                                OPT32(o->in[3]), o->p[0], o->p[1], M, N, K,
+                                (int8_t *)(void *)APTR(o->out));
+      }
       break;
     }
     case SBL_OP_Q4G32_LMHEAD_I32:
@@ -678,6 +798,7 @@ int sbl_plan_run_ex(const struct sbl_plan *p, uint64_t cpu_caps, uint8_t *arena,
           (o->in[4] == SBL_NO_BUF)
               ? (const uint32_t *)0
               : (const uint32_t *)(const void *)PTR(o->in[4]);
+      const int32_t *aexp = (o->n_in == 6) ? OPT32(o->in[5]) : (const int32_t *)0;
       uint32_t n_rows = y->shape[0];
       int32_t *dst = (int32_t *)(void *)APTR(o->out);
 
@@ -691,14 +812,54 @@ int sbl_plan_run_ex(const struct sbl_plan *p, uint64_t cpu_caps, uint8_t *arena,
         dst = lm_scores_out;
         if (lm_pruned_out) *lm_pruned_out = 1;
       }
-      if (o->opcode == SBL_OP_Q4G32_LMHEAD_I32)
-        sbl_k_q4g32_lmhead_i32(cpu_caps, a_last, PTR(o->in[1]), OPT32(o->in[2]),
-                               OPT32(o->in[3]), rids, o->p[0], o->p[1], n_rows,
-                               K, dst);
+      if (aexp != 0) {
+        int per_grp = (BUF(o->in[5])->rank == 2);
+        uint32_t estr = per_grp ? (K / SBL_GROUP_SIZE) : 1u;
+        const int32_t *ae_last = aexp + (uint64_t)(M - 1u) * estr;
+        if (o->opcode == SBL_OP_Q4G32_LMHEAD_I32)
+          sbl_k_q4g32_lmhead_dyn(cpu_caps, a_last, PTR(o->in[1]),
+                                 OPT32(o->in[2]), OPT32(o->in[3]), rids,
+                                 ae_last, per_grp, o->p[0], n_rows, K, dst);
+        else
+          sbl_k_q8g32_lmhead_dyn(cpu_caps, a_last, PTR(o->in[1]),
+                                 OPT32(o->in[2]), OPT32(o->in[3]), rids,
+                                 ae_last, per_grp, o->p[0], n_rows, K, dst);
+      } else {
+        if (o->opcode == SBL_OP_Q4G32_LMHEAD_I32)
+          sbl_k_q4g32_lmhead_i32(cpu_caps, a_last, PTR(o->in[1]),
+                                 OPT32(o->in[2]), OPT32(o->in[3]), rids,
+                                 o->p[0], o->p[1], n_rows, K, dst);
+        else
+          sbl_k_q8g32_lmhead_i32(cpu_caps, a_last, PTR(o->in[1]),
+                                 OPT32(o->in[2]), OPT32(o->in[3]), rids,
+                                 o->p[0], o->p[1], n_rows, K, dst);
+      }
+      break;
+    }
+    case SBL_OP_ROW_EXP: {
+      uint32_t L = last_dim(x);
+      uint32_t grp = (y->rank == 2) ? SBL_GROUP_SIZE : L;
+      if (x->dtype == SBL_I16)
+        sbl_k_row_exp_i16((const int16_t *)(const void *)PTR(o->in[0]), o->p[0],
+                          o->p[1], (uint32_t)rows(x), L, grp,
+                          (int32_t *)(void *)APTR(o->out));
       else
-        sbl_k_q8g32_lmhead_i32(cpu_caps, a_last, PTR(o->in[1]), OPT32(o->in[2]),
-                               OPT32(o->in[3]), rids, o->p[0], o->p[1], n_rows,
-                               K, dst);
+        sbl_k_row_exp_i32((const int32_t *)(const void *)PTR(o->in[0]), o->p[0],
+                          o->p[1], (uint32_t)rows(x), L, grp,
+                          (int32_t *)(void *)APTR(o->out));
+      break;
+    }
+    case SBL_OP_ROW_QUANT_I8: {
+      uint32_t L = last_dim(x);
+      uint32_t grp = (BUF(o->in[1])->rank == 2) ? SBL_GROUP_SIZE : L;
+      if (x->dtype == SBL_I16)
+        sbl_k_row_quant_i16_to_i8((const int16_t *)(const void *)PTR(o->in[0]),
+                                  OPT32(o->in[1]), (uint32_t)rows(x), L, grp,
+                                  (int8_t *)(void *)APTR(o->out));
+      else
+        sbl_k_row_quant_i32_to_i8((const int32_t *)(const void *)PTR(o->in[0]),
+                                  OPT32(o->in[1]), (uint32_t)rows(x), L, grp,
+                                  (int8_t *)(void *)APTR(o->out));
       break;
     }
     default:

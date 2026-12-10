@@ -155,9 +155,11 @@ def load_merged_weights(base_path, adapter_path=None, adapter_cfg_path=None):
 # ---------------------------------------------------------------------------
 
 def quantize_q4g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
-                          bias_f32=None, for_lmhead=False):
+                          bias_f32=None, for_lmhead=False, dyn_out_bits=None):
     """Quantize [N, K] float32 matrix into Q4G32 (18 B / 32 weights, split
-    nibbles w_u4 = w_s4 + 8, per-row shared shift + per-group int16 scale_g)."""
+    nibbles w_u4 = w_s4 + 8, per-row shared shift + per-group int16 scale_g).
+    When dyn_out_bits is set, bias_i32 is quantized directly in Q(dyn_out_bits)
+    (bias_shift=0) for dynamic per-row activation exponent matmul."""
     N, K = w_f32.shape
     assert K % 32 == 0, f"K={K} not divisible by 32"
     ng = K // 32
@@ -177,6 +179,7 @@ def quantize_q4g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
     eff = (act_scale * w_step) / eff_out  # [N, ng]
     row_max_eff = np.max(eff, axis=1)  # [N]
 
+    max_sh = 56 if dyn_out_bits is not None else 30
     shifts = np.zeros(N, dtype=np.int32)
     scales_i16 = np.zeros((N, ng), dtype=np.int16)
     for n in range(N):
@@ -186,9 +189,9 @@ def quantize_q4g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
             continue
         # Choose shift so max(eff) * 2^shift lands near 16384 (fits int16 comfortably).
         sh = int(math.floor(math.log2(16384.0 / rm)))
-        sh = max(0, min(30, sh))
+        sh = max(0, min(max_sh, sh))
         shifts[n] = sh
-        sg = np.round(eff[n] * (1 << sh))
+        sg = np.round(eff[n] * (2.0 ** sh))
         scales_i16[n] = np.clip(sg, 0, 32767).astype(np.int16)
 
     # Assemble [N, ng, 18] bytes: 16B packed_qs + 2B little-endian int16 scale_g.
@@ -199,21 +202,27 @@ def quantize_q4g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
     bias_i32 = None
     bias_shift = 0
     if bias_f32 is not None:
-        # bias_f32[n] / eff_out * 2^(shifts[n] - bias_shift) -> int32
-        b_scaled = (bias_f32 / eff_out) * np.exp2(shifts.astype(np.float64))
-        b_max = float(np.max(np.abs(b_scaled))) if N > 0 else 0.0
-        while b_max > 1.5e9 and bias_shift < 24:
-            bias_shift += 1
-            b_max /= 2.0
-        bias_i32 = np.clip(
-            np.round(b_scaled / float(1 << bias_shift)), -2147483647, 2147483647
-        ).astype("<i4")
+        if dyn_out_bits is not None:
+            b_scaled = bias_f32.astype(np.float64) * (2.0 ** dyn_out_bits)
+            bias_i32 = np.clip(
+                np.round(b_scaled), -2147483647, 2147483647
+            ).astype("<i4")
+        else:
+            # bias_f32[n] / eff_out * 2^(shifts[n] - bias_shift) -> int32
+            b_scaled = (bias_f32 / eff_out) * np.exp2(shifts.astype(np.float64))
+            b_max = float(np.max(np.abs(b_scaled))) if N > 0 else 0.0
+            while b_max > 1.5e9 and bias_shift < 24:
+                bias_shift += 1
+                b_max /= 2.0
+            bias_i32 = np.clip(
+                np.round(b_scaled / float(1 << bias_shift)), -2147483647, 2147483647
+            ).astype("<i4")
 
     return blk.reshape(N, ng * 18).tobytes(), bias_i32, shifts.astype("<i4"), bias_shift
 
 
 def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
-                          bias_f32=None, for_lmhead=False):
+                          bias_f32=None, for_lmhead=False, dyn_out_bits=None):
     """Quantize [N, K] float32 matrix into Q8G32 (36 B / 32 weights: 32B int8 +
     2B int16 scale_g + 2B int16 w_sum)."""
     N, K = w_f32.shape
@@ -230,6 +239,7 @@ def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
     eff = (act_scale * w_step) / eff_out
     row_max_eff = np.max(eff, axis=1)
 
+    max_sh = 56 if dyn_out_bits is not None else 30
     shifts = np.zeros(N, dtype=np.int32)
     scales_i16 = np.zeros((N, ng), dtype=np.int16)
     for n in range(N):
@@ -238,9 +248,9 @@ def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
             shifts[n] = 15
             continue
         sh = int(math.floor(math.log2(16384.0 / rm)))
-        sh = max(0, min(30, sh))
+        sh = max(0, min(max_sh, sh))
         shifts[n] = sh
-        sg = np.round(eff[n] * (1 << sh))
+        sg = np.round(eff[n] * (2.0 ** sh))
         scales_i16[n] = np.clip(sg, 0, 32767).astype(np.int16)
 
     blk = np.empty((N, ng, 36), dtype=np.uint8)
@@ -251,20 +261,36 @@ def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
     bias_i32 = None
     bias_shift = 0
     if bias_f32 is not None:
-        b_scaled = (bias_f32 / eff_out) * np.exp2(shifts.astype(np.float64))
-        b_max = float(np.max(np.abs(b_scaled))) if N > 0 else 0.0
-        while b_max > 1.5e9 and bias_shift < 24:
-            bias_shift += 1
-            b_max /= 2.0
-        bias_i32 = np.clip(
-            np.round(b_scaled / float(1 << bias_shift)), -2147483647, 2147483647
-        ).astype("<i4")
+        if dyn_out_bits is not None:
+            b_scaled = bias_f32.astype(np.float64) * (2.0 ** dyn_out_bits)
+            bias_i32 = np.clip(
+                np.round(b_scaled), -2147483647, 2147483647
+            ).astype("<i4")
+        else:
+            b_scaled = (bias_f32 / eff_out) * np.exp2(shifts.astype(np.float64))
+            b_max = float(np.max(np.abs(b_scaled))) if N > 0 else 0.0
+            while b_max > 1.5e9 and bias_shift < 24:
+                bias_shift += 1
+                b_max /= 2.0
+            bias_i32 = np.clip(
+                np.round(b_scaled / float(1 << bias_shift)), -2147483647, 2147483647
+            ).astype("<i4")
 
     return blk.reshape(N, ng * 36).tobytes(), bias_i32, shifts.astype("<i4"), bias_shift
 
 
 def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=1000000.0):
-    """Build an SBLP v2 Plan for Qwen2-architecture safetensors weights."""
+    """Build a high-fidelity SBLP v2 Plan for Qwen2-architecture safetensors weights.
+
+    Fixed-point conventions (integer-only, zero clipping on Qwen2.5 outliers):
+      - Residual stream x: int32 Q12 (1/4096, range +/-524,288), exact ADD_RQ [1,1,0].
+      - Embedding table: int8 with exact GATHER rescaling into int32 Q12.
+      - RMSNorm: int32 Q12 -> int32 Q12 (overflow-safe per-row pre-shift).
+      - Matmul inputs: per-row dynamic int8 + int32 exponent (ROW_EXP + ROW_QUANT_I8).
+      - Q/K/V, RoPE, Attention: int16 Q7 (1/128, range +/-256), int32 softmax scores.
+      - Gate/Up: int16 Q7 -> SwiGLU (Q14 sigmoid LUT) -> int32 Q12.
+      - LM-head output: int32 Q8 logits (1/256).
+    """
     emb_f32 = weights["model.embed_tokens.weight"]
     V, H = emb_f32.shape
 
@@ -287,18 +313,33 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
     op_lm = "Q4G32_LMHEAD_I32" if is_q4 else "Q8G32_LMHEAD_I32"
     blk_bytes = 18 if is_q4 else 36
 
+    F_RES = 12    # residual stream: int32 Q12 (1/4096)
+    F_QKV = 7     # Q/K/V & attention: int16 Q7 (1/128)
+    F_MLP = 7     # gate/up: int16 Q7 (1/128)
+    F_SW = 12     # SwiGLU output: int32 Q12 (1/4096)
+    F_LOGIT = 8   # LM-head logits: int32 Q8 (1/256)
+
     p = F.Plan()
     ids_buf = p.arena_buf(F.U32, [seq_len])
     p.input0 = ids_buf.id
 
-    # Quantize token embedding table to int8 (scale 1/32).
+    # Quantize token embedding table to int8, then GATHER directly into int32 Q12
+    # using exact (mult, shift) so embedding scale matches the residual stream.
     emb_scale = float(np.max(np.abs(emb_f32))) / 127.0 if emb_f32.size else 1.0
     emb_scale = max(emb_scale, 1e-6)
     emb_i8 = np.clip(np.round(emb_f32 / emb_scale), -128, 127).astype(np.int8)
     emb_const = p.const_bytes(F.I8, [V, H], emb_i8.tobytes())
-    x = p.op("GATHER", [ids_buf, emb_const], p.arena_buf(F.I8, [seq_len, H]))
+    emb_factor = emb_scale * (1 << F_RES)
+    emb_shift = max(0, min(30, int(math.floor(math.log2((1 << 22) / max(emb_factor, 1e-12))))))
+    emb_mult = max(1, min((1 << 24), int(round(emb_factor * (1 << emb_shift)))))
+    x = p.op(
+        "GATHER",
+        [ids_buf, emb_const],
+        p.arena_buf(F.I32, [seq_len, H]),
+        [emb_mult, emb_shift],
+    )
 
-    # Shared tables: RoPE cos/sin (Q1.14), SiLU int16 LUT (scale 1/32 -> Q10),
+    # Shared tables: RoPE cos/sin (Q1.14), Q14 sigmoid LUT on [-8, +8],
     # and causal softmax exp LUT.
     half = head_dim // 2
     inv_freq = np.array(
@@ -311,55 +352,82 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
     cos_c = p.const_bytes(F.I16, [seq_len, half], cos_i16.tobytes())
     sin_c = p.const_bytes(F.I16, [seq_len, half], sin_i16.tobytes())
 
-    # SiLU LUT: input gate int8 represents gate/16.0 in [-8, +8]; output Q8.
-    silu_vals = []
+    # Sigmoid LUT in Q14 ([0..16384]) for x = (i - 128) / 16.0 in [-8, +8).
+    sig_vals = []
     for i in range(256):
         xf = (i - 128) / 16.0
-        yv = xf / (1.0 + math.exp(-xf))
-        silu_vals.append(max(-32768, min(32767, int(round(yv * 256.0)))))
-    silu_c = p.const_buf(F.I16, [256], silu_vals)
+        yv = 1.0 / (1.0 + math.exp(-xf))
+        sig_vals.append(max(0, min(16384, int(round(yv * 16384.0)))))
+    sig_c = p.const_buf(F.I16, [256], sig_vals)
 
     exp_vals = [max(1, int(round(65536.0 * math.exp(-i / 16.0)))) for i in range(256)]
     exp_c = p.const_buf(F.I32, [256], exp_vals)
 
-    def add_rmsnorm(inp, g_f32):
-        # nq is Q7 (d/rms * 128); gamma_q = round(gamma * 2048); shift=13 -> int8.
-        g_i32 = np.clip(np.round(g_f32 * 2048.0), -(1 << 23), (1 << 23)).astype("<i4")
-        gc = p.const_bytes(F.I32, [len(g_i32)], g_i32.tobytes())
-        return p.op("RMSNORM", [inp, gc], p.arena_buf(F.I8, list(inp.shape)), [13, 1])
+    # RMSNorm eps=1e-6 in Q16 of (int32 Q12)^2: 1e-6 * 4096^2 * 65536 = 1,099,512.
+    rms_eps_q16 = int(round(1e-6 * ((1 << F_RES) ** 2) * 65536.0))
+    qk_shift = 2 * F_QKV + int(round(math.log2(math.sqrt(head_dim)))) - 4
 
-    def add_linear(inp, w_name, b_name=None):
+    def add_rmsnorm(inp, g_f32):
+        # nq is Q8, gamma is Q14 -> nq*gamma is Q22; shift=10 -> int32 Q12.
+        g_i32 = np.clip(np.round(g_f32 * 16384.0), -(1 << 23), (1 << 23)).astype("<i4")
+        gc = p.const_bytes(F.I32, [len(g_i32)], g_i32.tobytes())
+        return p.op("RMSNORM", [inp, gc], p.arena_buf(F.I32, list(inp.shape)), [22 - F_RES, rms_eps_q16])
+
+    def quant_act(y):
+        ng = y.shape[1] // 32
+        exp = p.op("ROW_EXP", [y], p.arena_buf(F.I32, [seq_len, ng]), [-12, 24])
+        q = p.op("ROW_QUANT_I8", [y, exp], p.arena_buf(F.I8, list(y.shape)))
+        return q, exp
+
+    def add_linear(a_q, a_exp, w_name, f_in, f_out, out_dt, b_name=None):
         wf = weights[w_name]
         bf = weights[b_name] if (b_name and b_name in weights) else None
         N, K = wf.shape
-        wb, bi32, sh, bsh = qfn(wf, act_scale=1.0 / 16.0, out_scale=1.0 / 16.0, bias_f32=bf)
+        wb, bi32, sh, _ = qfn(
+            wf,
+            act_scale=2.0 ** (-f_in),
+            out_scale=2.0 ** (-f_out),
+            bias_f32=bf,
+            dyn_out_bits=f_out,
+        )
         wc = p.const_bytes(F.U8, [N, (K // 32) * blk_bytes], wb)
         bc = p.const_bytes(F.I32, [N], bi32.tobytes()) if bi32 is not None else None
         sc = p.const_bytes(F.I32, [N], sh.tobytes())
-        return p.op(op_mm, [inp, wc, bc, sc], p.arena_buf(F.I8, [seq_len, N]), [0, bsh, K])
+        return p.op(op_mm, [a_q, wc, bc, sc, a_exp], p.arena_buf(out_dt, [seq_len, N]), [0, 0, K])
 
     for l in range(n_layers):
         pref = f"model.layers.{l}"
         xn = add_rmsnorm(x, weights[f"{pref}.input_layernorm.weight"])
-        q = add_linear(xn, f"{pref}.self_attn.q_proj.weight", f"{pref}.self_attn.q_proj.bias")
-        k = add_linear(xn, f"{pref}.self_attn.k_proj.weight", f"{pref}.self_attn.k_proj.bias")
-        v = add_linear(xn, f"{pref}.self_attn.v_proj.weight", f"{pref}.self_attn.v_proj.bias")
-        qr = p.op("ROPE_NEOX", [q, cos_c, sin_c], p.arena_buf(F.I8, [seq_len, H]), [hq, head_dim, 0])
-        kr = p.op("ROPE_NEOX", [k, cos_c, sin_c], p.arena_buf(F.I8, [seq_len, kv_dim]), [hkv, head_dim, 0])
-        att = p.op("GQA_CAUSAL_ATTN", [qr, kr, v, exp_c], p.arena_buf(F.I8, [seq_len, H]), [hq, hkv, head_dim, 7])
-        o = add_linear(att, f"{pref}.self_attn.o_proj.weight")
-        x = p.op("ADD_RQ", [x, o], p.arena_buf(F.I8, [seq_len, H]), [1, 1, 1])
+        xn_q, xn_exp = quant_act(xn)
+        q = add_linear(xn_q, xn_exp, f"{pref}.self_attn.q_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.q_proj.bias")
+        k = add_linear(xn_q, xn_exp, f"{pref}.self_attn.k_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.k_proj.bias")
+        v = add_linear(xn_q, xn_exp, f"{pref}.self_attn.v_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.v_proj.bias")
+        qr = p.op("ROPE_NEOX", [q, cos_c, sin_c], p.arena_buf(F.I16, [seq_len, H]), [hq, head_dim, 0])
+        kr = p.op("ROPE_NEOX", [k, cos_c, sin_c], p.arena_buf(F.I16, [seq_len, kv_dim]), [hkv, head_dim, 0])
+        att = p.op("GQA_CAUSAL_ATTN", [qr, kr, v, exp_c], p.arena_buf(F.I16, [seq_len, H]), [hq, hkv, head_dim, qk_shift])
+        att_q, att_exp = quant_act(att)
+        o = add_linear(att_q, att_exp, f"{pref}.self_attn.o_proj.weight", F_QKV, F_RES, F.I32)
+        x = p.op("ADD_RQ", [x, o], p.arena_buf(F.I32, [seq_len, H]), [1, 1, 0])
 
         xn2 = add_rmsnorm(x, weights[f"{pref}.post_attention_layernorm.weight"])
-        gate = add_linear(xn2, f"{pref}.mlp.gate_proj.weight")
-        up = add_linear(xn2, f"{pref}.mlp.up_proj.weight")
-        sw = p.op("SWIGLU_RQ", [gate, up, silu_c], p.arena_buf(F.I8, [seq_len, ffn]), [8])
-        down = add_linear(sw, f"{pref}.mlp.down_proj.weight")
-        x = p.op("ADD_RQ", [x, down], p.arena_buf(F.I8, [seq_len, H]), [1, 1, 1])
+        xn2_q, xn2_exp = quant_act(xn2)
+        gate = add_linear(xn2_q, xn2_exp, f"{pref}.mlp.gate_proj.weight", F_RES, F_MLP, F.I16)
+        up = add_linear(xn2_q, xn2_exp, f"{pref}.mlp.up_proj.weight", F_RES, F_MLP, F.I16)
+        sw = p.op("SWIGLU_RQ", [gate, up, sig_c], p.arena_buf(F.I32, [seq_len, ffn]), [2 * F_MLP - F_SW])
+        sw_q, sw_exp = quant_act(sw)
+        down = add_linear(sw_q, sw_exp, f"{pref}.mlp.down_proj.weight", F_SW, F_RES, F.I32)
+        x = p.op("ADD_RQ", [x, down], p.arena_buf(F.I32, [seq_len, H]), [1, 1, 0])
 
     x_final = add_rmsnorm(x, weights["model.norm.weight"])
+    xf_q, xf_exp = quant_act(x_final)
     lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
-    wb, bi32, sh, bsh = qfn(lm_w, act_scale=1.0 / 16.0, for_lmhead=True)
+    wb, bi32, sh, _ = qfn(
+        lm_w,
+        act_scale=2.0 ** (-F_RES),
+        out_scale=2.0 ** (-F_LOGIT),
+        for_lmhead=True,
+        dyn_out_bits=F_LOGIT,
+    )
     lm_wc = p.const_bytes(F.U8, [V, (H // 32) * blk_bytes], wb)
     lm_sc = p.const_bytes(F.I32, [V], sh.tobytes())
     if lm_ids:
@@ -368,7 +436,12 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
     else:
         rids_c = None
         n_out = V
-    logits = p.op(op_lm, [x_final, lm_wc, None, lm_sc, rids_c], p.arena_buf(F.I32, [n_out]), [0, bsh, H])
+    logits = p.op(
+        op_lm,
+        [xf_q, lm_wc, None, lm_sc, rids_c, xf_exp],
+        p.arena_buf(F.I32, [n_out]),
+        [0, 0, H],
+    )
     p.output = logits.id
 
     arena_bytes = p.pack_arena()

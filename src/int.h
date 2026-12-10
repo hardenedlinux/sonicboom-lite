@@ -19,6 +19,12 @@ static inline int8_t sbl_sat8(int64_t x) {
   return (int8_t)x;
 }
 
+static inline int16_t sbl_sat16(int64_t x) {
+  if (x > 32767) return 32767;
+  if (x < -32768) return -32768;
+  return (int16_t)x;
+}
+
 static inline int32_t sbl_sat32(int64_t x) {
   if (x > INT32_MAX) return INT32_MAX;
   if (x < INT32_MIN) return INT32_MIN;
@@ -38,6 +44,21 @@ static inline int64_t sbl_rshift_round(int64_t x, unsigned n) {
   ux = (uint64_t)x;
   ux = (ux + (1ull << (n - 1))) >> n;
   return (int64_t)ux;
+}
+
+/* Signed shift with rounding (sh >= 0: right shift; sh < 0: saturating left
+ * shift clamped to int32 range). Overflow-free for any int64 x and int32 sh. */
+static inline int64_t sbl_shift_round(int64_t x, int32_t sh) {
+  if (sh >= 0) {
+    unsigned u = (sh > 62) ? 62u : (unsigned)sh;
+    return sbl_rshift_round(x, u);
+  } else {
+    unsigned u = (sh < -30) ? 30u : (unsigned)(-sh);
+    int64_t lim = (int64_t)INT32_MAX >> u;
+    if (x > lim) return INT32_MAX;
+    if (x < -lim) return INT32_MIN;
+    return x * (1ll << u);
+  }
 }
 
 /* Requantize an int32 accumulator to int8:

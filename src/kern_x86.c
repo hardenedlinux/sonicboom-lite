@@ -26,6 +26,48 @@ static inline int64_t scale_bias(int32_t b, unsigned bsh) {
   return (int64_t)b * (1ll << bsh);
 }
 
+static inline void store_dyn_out(int64_t acc, const int32_t *bias, uint32_t n,
+                                 int32_t sh, int32_t ae, uint8_t out_dt,
+                                 void *orow) {
+  int64_t v = sbl_shift_round(acc, sh - ae);
+  if (bias) v += (int64_t)bias[n];
+  if (out_dt == SBL_I16)
+    ((int16_t *)orow)[n] = sbl_sat16(v);
+  else if (out_dt == SBL_I32)
+    ((int32_t *)orow)[n] = sbl_sat32(v);
+  else
+    ((int8_t *)orow)[n] = sbl_sat8(v);
+}
+
+static inline void *row_ptr_dt(void *base, uint64_t row_off, uint8_t dt) {
+  if (dt == SBL_I16) return (int16_t *)base + row_off;
+  if (dt == SBL_I32) return (int32_t *)base + row_off;
+  return (int8_t *)base + row_off;
+}
+
+static inline int32_t row_max_exp(const int32_t *erow, uint32_t ng, int per_grp) {
+  if (!erow) return 0;
+  if (!per_grp) return erow[0];
+  int32_t mx = erow[0];
+  for (uint32_t g = 1; g < ng; g++)
+    if (erow[g] > mx) mx = erow[g];
+  return mx;
+}
+
+static inline int64_t grp_term(int32_t dot32, int32_t scale_g, unsigned dsh) {
+  int64_t p = (int64_t)dot32 * (int64_t)scale_g;
+  return (dsh == 0u) ? p : sbl_rshift_round(p, dsh);
+}
+
+static inline unsigned grp_dsh(const int32_t *erow, uint32_t g, int per_grp,
+                               int32_t max_e) {
+  if (!per_grp || !erow) return 0u;
+  int64_t d = (int64_t)max_e - (int64_t)erow[g];
+  if (d <= 0) return 0u;
+  if (d > 62) return 62u;
+  return (unsigned)d;
+}
+
 __attribute__((target("avx2"))) static inline int32_t hsum256_epi32(__m256i v) {
   __m128i lo = _mm256_castsi256_si128(v);
   __m128i hi = _mm256_extracti128_si256(v, 1);
@@ -429,6 +471,359 @@ int sbl_simd_caps_available(uint64_t cpu_caps) {
   return (cpu_caps & ~(SBL_CPU_AVX2 | SBL_CPU_AVX_VNNI)) == 0ull;
 }
 
+__attribute__((target("avx2"))) static void
+q4g32_matmul_dyn_avx2(const int8_t *a, const uint8_t *w, const int32_t *bias,
+                      const int32_t *shift_tab, const int32_t *a_exp,
+                      int a_exp_per_grp, int32_t shift, uint32_t M, uint32_t N,
+                      uint32_t K, uint8_t out_dt, void *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 18u;
+  int32_t a_sums[2048];
+
+  for (uint32_t m = 0; m < M; m++) {
+    const int8_t *ar = a + (uint64_t)m * K;
+    void *orow = row_ptr_dt(out, (uint64_t)m * N, out_dt);
+    const int32_t *erow =
+        a_exp ? (a_exp + (uint64_t)m * (a_exp_per_grp ? ng : 1u)) : 0;
+    int32_t ae = row_max_exp(erow, ng, a_exp_per_grp);
+    for (uint32_t g = 0; g < ng; g++)
+      a_sums[g] = sum_i8_32_avx2(ar + (uint64_t)g * 32u);
+
+    uint32_t n = 0;
+    for (; n + 4u <= N; n += 4u) {
+      const uint8_t *w0 = w + (uint64_t)(n + 0u) * rb;
+      const uint8_t *w1 = w + (uint64_t)(n + 1u) * rb;
+      const uint8_t *w2 = w + (uint64_t)(n + 2u) * rb;
+      const uint8_t *w3 = w + (uint64_t)(n + 3u) * rb;
+      int64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        __m256i as8 =
+            _mm256_loadu_si256((const __m256i *)(const void *)(ar + (uint64_t)g * 32u));
+        int32_t asum = a_sums[g];
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *b0 = w0 + (uint64_t)g * 18u;
+        const uint8_t *b1 = w1 + (uint64_t)g * 18u;
+        const uint8_t *b2 = w2 + (uint64_t)g * 18u;
+        const uint8_t *b3 = w3 + (uint64_t)g * 18u;
+        acc0 += grp_term(q4g32_dot_avx2(as8, b0, asum), (int32_t)rd_i16_le(b0 + 16u), dsh);
+        acc1 += grp_term(q4g32_dot_avx2(as8, b1, asum), (int32_t)rd_i16_le(b1 + 16u), dsh);
+        acc2 += grp_term(q4g32_dot_avx2(as8, b2, asum), (int32_t)rd_i16_le(b2 + 16u), dsh);
+        acc3 += grp_term(q4g32_dot_avx2(as8, b3, asum), (int32_t)rd_i16_le(b3 + 16u), dsh);
+      }
+      store_dyn_out(acc0, bias, n + 0u, shift_tab ? shift_tab[n + 0u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc1, bias, n + 1u, shift_tab ? shift_tab[n + 1u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc2, bias, n + 2u, shift_tab ? shift_tab[n + 2u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc3, bias, n + 3u, shift_tab ? shift_tab[n + 3u] : shift, ae, out_dt, orow);
+    }
+    for (; n < N; n++) {
+      const uint8_t *wr = w + (uint64_t)n * rb;
+      int64_t acc = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        __m256i as8 =
+            _mm256_loadu_si256((const __m256i *)(const void *)(ar + (uint64_t)g * 32u));
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *bg = wr + (uint64_t)g * 18u;
+        acc += grp_term(q4g32_dot_avx2(as8, bg, a_sums[g]), (int32_t)rd_i16_le(bg + 16u), dsh);
+      }
+      store_dyn_out(acc, bias, n, shift_tab ? shift_tab[n] : shift, ae, out_dt, orow);
+    }
+  }
+}
+
+__attribute__((target("avx2,avxvnni"))) static void
+q4g32_matmul_dyn_vnni(const int8_t *a, const uint8_t *w, const int32_t *bias,
+                      const int32_t *shift_tab, const int32_t *a_exp,
+                      int a_exp_per_grp, int32_t shift, uint32_t M, uint32_t N,
+                      uint32_t K, uint8_t out_dt, void *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 18u;
+  int32_t a_sums[2048];
+
+  for (uint32_t m = 0; m < M; m++) {
+    const int8_t *ar = a + (uint64_t)m * K;
+    void *orow = row_ptr_dt(out, (uint64_t)m * N, out_dt);
+    const int32_t *erow =
+        a_exp ? (a_exp + (uint64_t)m * (a_exp_per_grp ? ng : 1u)) : 0;
+    int32_t ae = row_max_exp(erow, ng, a_exp_per_grp);
+    for (uint32_t g = 0; g < ng; g++)
+      a_sums[g] = sum_i8_32_avx2(ar + (uint64_t)g * 32u);
+
+    uint32_t n = 0;
+    for (; n + 4u <= N; n += 4u) {
+      const uint8_t *w0 = w + (uint64_t)(n + 0u) * rb;
+      const uint8_t *w1 = w + (uint64_t)(n + 1u) * rb;
+      const uint8_t *w2 = w + (uint64_t)(n + 2u) * rb;
+      const uint8_t *w3 = w + (uint64_t)(n + 3u) * rb;
+      int64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        __m256i as8 =
+            _mm256_loadu_si256((const __m256i *)(const void *)(ar + (uint64_t)g * 32u));
+        int32_t asum = a_sums[g];
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *b0 = w0 + (uint64_t)g * 18u;
+        const uint8_t *b1 = w1 + (uint64_t)g * 18u;
+        const uint8_t *b2 = w2 + (uint64_t)g * 18u;
+        const uint8_t *b3 = w3 + (uint64_t)g * 18u;
+        acc0 += grp_term(q4g32_dot_vnni(as8, b0, asum), (int32_t)rd_i16_le(b0 + 16u), dsh);
+        acc1 += grp_term(q4g32_dot_vnni(as8, b1, asum), (int32_t)rd_i16_le(b1 + 16u), dsh);
+        acc2 += grp_term(q4g32_dot_vnni(as8, b2, asum), (int32_t)rd_i16_le(b2 + 16u), dsh);
+        acc3 += grp_term(q4g32_dot_vnni(as8, b3, asum), (int32_t)rd_i16_le(b3 + 16u), dsh);
+      }
+      store_dyn_out(acc0, bias, n + 0u, shift_tab ? shift_tab[n + 0u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc1, bias, n + 1u, shift_tab ? shift_tab[n + 1u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc2, bias, n + 2u, shift_tab ? shift_tab[n + 2u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc3, bias, n + 3u, shift_tab ? shift_tab[n + 3u] : shift, ae, out_dt, orow);
+    }
+    for (; n < N; n++) {
+      const uint8_t *wr = w + (uint64_t)n * rb;
+      int64_t acc = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        __m256i as8 =
+            _mm256_loadu_si256((const __m256i *)(const void *)(ar + (uint64_t)g * 32u));
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *bg = wr + (uint64_t)g * 18u;
+        acc += grp_term(q4g32_dot_vnni(as8, bg, a_sums[g]), (int32_t)rd_i16_le(bg + 16u), dsh);
+      }
+      store_dyn_out(acc, bias, n, shift_tab ? shift_tab[n] : shift, ae, out_dt, orow);
+    }
+  }
+}
+
+__attribute__((target("avx2"))) static void
+q8g32_matmul_dyn_avx2(const int8_t *a, const uint8_t *w, const int32_t *bias,
+                      const int32_t *shift_tab, const int32_t *a_exp,
+                      int a_exp_per_grp, int32_t shift, uint32_t M, uint32_t N,
+                      uint32_t K, uint8_t out_dt, void *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 36u;
+
+  for (uint32_t m = 0; m < M; m++) {
+    const int8_t *ar = a + (uint64_t)m * K;
+    void *orow = row_ptr_dt(out, (uint64_t)m * N, out_dt);
+    const int32_t *erow =
+        a_exp ? (a_exp + (uint64_t)m * (a_exp_per_grp ? ng : 1u)) : 0;
+    int32_t ae = row_max_exp(erow, ng, a_exp_per_grp);
+    uint32_t n = 0;
+    for (; n + 4u <= N; n += 4u) {
+      const uint8_t *w0 = w + (uint64_t)(n + 0u) * rb;
+      const uint8_t *w1 = w + (uint64_t)(n + 1u) * rb;
+      const uint8_t *w2 = w + (uint64_t)(n + 2u) * rb;
+      const uint8_t *w3 = w + (uint64_t)(n + 3u) * rb;
+      int64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        const int8_t *ag = ar + (uint64_t)g * 32u;
+        __m256i alo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)ag));
+        __m256i ahi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(ag + 16)));
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *b0 = w0 + (uint64_t)g * 36u;
+        const uint8_t *b1 = w1 + (uint64_t)g * 36u;
+        const uint8_t *b2 = w2 + (uint64_t)g * 36u;
+        const uint8_t *b3 = w3 + (uint64_t)g * 36u;
+        acc0 += grp_term(q8g32_dot_avx2(alo, ahi, b0), (int32_t)rd_i16_le(b0 + 32u), dsh);
+        acc1 += grp_term(q8g32_dot_avx2(alo, ahi, b1), (int32_t)rd_i16_le(b1 + 32u), dsh);
+        acc2 += grp_term(q8g32_dot_avx2(alo, ahi, b2), (int32_t)rd_i16_le(b2 + 32u), dsh);
+        acc3 += grp_term(q8g32_dot_avx2(alo, ahi, b3), (int32_t)rd_i16_le(b3 + 32u), dsh);
+      }
+      store_dyn_out(acc0, bias, n + 0u, shift_tab ? shift_tab[n + 0u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc1, bias, n + 1u, shift_tab ? shift_tab[n + 1u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc2, bias, n + 2u, shift_tab ? shift_tab[n + 2u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc3, bias, n + 3u, shift_tab ? shift_tab[n + 3u] : shift, ae, out_dt, orow);
+    }
+    for (; n < N; n++) {
+      const uint8_t *wr = w + (uint64_t)n * rb;
+      int64_t acc = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        const int8_t *ag = ar + (uint64_t)g * 32u;
+        __m256i alo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)ag));
+        __m256i ahi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(ag + 16)));
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *bg = wr + (uint64_t)g * 36u;
+        acc += grp_term(q8g32_dot_avx2(alo, ahi, bg), (int32_t)rd_i16_le(bg + 32u), dsh);
+      }
+      store_dyn_out(acc, bias, n, shift_tab ? shift_tab[n] : shift, ae, out_dt, orow);
+    }
+  }
+}
+
+__attribute__((target("avx2,avxvnni"))) static void
+q8g32_matmul_dyn_vnni(const int8_t *a, const uint8_t *w, const int32_t *bias,
+                      const int32_t *shift_tab, const int32_t *a_exp,
+                      int a_exp_per_grp, int32_t shift, uint32_t M, uint32_t N,
+                      uint32_t K, uint8_t out_dt, void *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 36u;
+  __m256i sign_flip = _mm256_set1_epi8((char)0x80);
+
+  for (uint32_t m = 0; m < M; m++) {
+    const int8_t *ar = a + (uint64_t)m * K;
+    void *orow = row_ptr_dt(out, (uint64_t)m * N, out_dt);
+    const int32_t *erow =
+        a_exp ? (a_exp + (uint64_t)m * (a_exp_per_grp ? ng : 1u)) : 0;
+    int32_t ae = row_max_exp(erow, ng, a_exp_per_grp);
+    uint32_t n = 0;
+    for (; n + 4u <= N; n += 4u) {
+      const uint8_t *w0 = w + (uint64_t)(n + 0u) * rb;
+      const uint8_t *w1 = w + (uint64_t)(n + 1u) * rb;
+      const uint8_t *w2 = w + (uint64_t)(n + 2u) * rb;
+      const uint8_t *w3 = w + (uint64_t)(n + 3u) * rb;
+      int64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        __m256i au8 = _mm256_xor_si256(
+            _mm256_loadu_si256((const __m256i *)(const void *)(ar + (uint64_t)g * 32u)),
+            sign_flip);
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *b0 = w0 + (uint64_t)g * 36u;
+        const uint8_t *b1 = w1 + (uint64_t)g * 36u;
+        const uint8_t *b2 = w2 + (uint64_t)g * 36u;
+        const uint8_t *b3 = w3 + (uint64_t)g * 36u;
+        acc0 += grp_term(q8g32_dot_vnni(au8, b0), (int32_t)rd_i16_le(b0 + 32u), dsh);
+        acc1 += grp_term(q8g32_dot_vnni(au8, b1), (int32_t)rd_i16_le(b1 + 32u), dsh);
+        acc2 += grp_term(q8g32_dot_vnni(au8, b2), (int32_t)rd_i16_le(b2 + 32u), dsh);
+        acc3 += grp_term(q8g32_dot_vnni(au8, b3), (int32_t)rd_i16_le(b3 + 32u), dsh);
+      }
+      store_dyn_out(acc0, bias, n + 0u, shift_tab ? shift_tab[n + 0u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc1, bias, n + 1u, shift_tab ? shift_tab[n + 1u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc2, bias, n + 2u, shift_tab ? shift_tab[n + 2u] : shift, ae, out_dt, orow);
+      store_dyn_out(acc3, bias, n + 3u, shift_tab ? shift_tab[n + 3u] : shift, ae, out_dt, orow);
+    }
+    for (; n < N; n++) {
+      const uint8_t *wr = w + (uint64_t)n * rb;
+      int64_t acc = 0;
+      for (uint32_t g = 0; g < ng; g++) {
+        __m256i au8 = _mm256_xor_si256(
+            _mm256_loadu_si256((const __m256i *)(const void *)(ar + (uint64_t)g * 32u)),
+            sign_flip);
+        unsigned dsh = grp_dsh(erow, g, a_exp_per_grp, ae);
+        const uint8_t *bg = wr + (uint64_t)g * 36u;
+        acc += grp_term(q8g32_dot_vnni(au8, bg), (int32_t)rd_i16_le(bg + 32u), dsh);
+      }
+      store_dyn_out(acc, bias, n, shift_tab ? shift_tab[n] : shift, ae, out_dt, orow);
+    }
+  }
+}
+
+__attribute__((target("avx2,avxvnni"))) static void
+q4g32_lmhead_dyn_vnni(const int8_t *a_last, const uint8_t *w,
+                      const int32_t *bias, const int32_t *shift_tab,
+                      const uint32_t *row_ids, const int32_t *a_exp_last,
+                      int a_exp_per_grp, int32_t shift, uint32_t n_rows,
+                      uint32_t K, int32_t *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 18u;
+  int32_t a_sums[2048];
+  int32_t ae = row_max_exp(a_exp_last, ng, a_exp_per_grp);
+  for (uint32_t g = 0; g < ng; g++)
+    a_sums[g] = sum_i8_32_avx2(a_last + (uint64_t)g * 32u);
+
+  for (uint32_t i = 0; i < n_rows; i++) {
+    uint32_t r = row_ids ? row_ids[i] : i;
+    const uint8_t *wr = w + (uint64_t)r * rb;
+    int64_t acc = 0;
+    for (uint32_t g = 0; g < ng; g++) {
+      __m256i as8 = _mm256_loadu_si256(
+          (const __m256i *)(const void *)(a_last + (uint64_t)g * 32u));
+      unsigned dsh = grp_dsh(a_exp_last, g, a_exp_per_grp, ae);
+      const uint8_t *bg = wr + (uint64_t)g * 18u;
+      acc += grp_term(q4g32_dot_vnni(as8, bg, a_sums[g]), (int32_t)rd_i16_le(bg + 16u), dsh);
+    }
+    int32_t sh = shift_tab ? shift_tab[r] : shift;
+    int64_t v = sbl_shift_round(acc, sh - ae);
+    if (bias) v += (int64_t)bias[r];
+    out[i] = sbl_sat32(v);
+  }
+}
+
+__attribute__((target("avx2"))) static void
+q4g32_lmhead_dyn_avx2(const int8_t *a_last, const uint8_t *w,
+                      const int32_t *bias, const int32_t *shift_tab,
+                      const uint32_t *row_ids, const int32_t *a_exp_last,
+                      int a_exp_per_grp, int32_t shift, uint32_t n_rows,
+                      uint32_t K, int32_t *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 18u;
+  int32_t a_sums[2048];
+  int32_t ae = row_max_exp(a_exp_last, ng, a_exp_per_grp);
+  for (uint32_t g = 0; g < ng; g++)
+    a_sums[g] = sum_i8_32_avx2(a_last + (uint64_t)g * 32u);
+
+  for (uint32_t i = 0; i < n_rows; i++) {
+    uint32_t r = row_ids ? row_ids[i] : i;
+    const uint8_t *wr = w + (uint64_t)r * rb;
+    int64_t acc = 0;
+    for (uint32_t g = 0; g < ng; g++) {
+      __m256i as8 = _mm256_loadu_si256(
+          (const __m256i *)(const void *)(a_last + (uint64_t)g * 32u));
+      unsigned dsh = grp_dsh(a_exp_last, g, a_exp_per_grp, ae);
+      const uint8_t *bg = wr + (uint64_t)g * 18u;
+      acc += grp_term(q4g32_dot_avx2(as8, bg, a_sums[g]), (int32_t)rd_i16_le(bg + 16u), dsh);
+    }
+    int32_t sh = shift_tab ? shift_tab[r] : shift;
+    int64_t v = sbl_shift_round(acc, sh - ae);
+    if (bias) v += (int64_t)bias[r];
+    out[i] = sbl_sat32(v);
+  }
+}
+
+__attribute__((target("avx2,avxvnni"))) static void
+q8g32_lmhead_dyn_vnni(const int8_t *a_last, const uint8_t *w,
+                      const int32_t *bias, const int32_t *shift_tab,
+                      const uint32_t *row_ids, const int32_t *a_exp_last,
+                      int a_exp_per_grp, int32_t shift, uint32_t n_rows,
+                      uint32_t K, int32_t *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 36u;
+  __m256i sign_flip = _mm256_set1_epi8((char)0x80);
+  int32_t ae = row_max_exp(a_exp_last, ng, a_exp_per_grp);
+
+  for (uint32_t i = 0; i < n_rows; i++) {
+    uint32_t r = row_ids ? row_ids[i] : i;
+    const uint8_t *wr = w + (uint64_t)r * rb;
+    int64_t acc = 0;
+    for (uint32_t g = 0; g < ng; g++) {
+      __m256i au8 = _mm256_xor_si256(
+          _mm256_loadu_si256(
+              (const __m256i *)(const void *)(a_last + (uint64_t)g * 32u)),
+          sign_flip);
+      unsigned dsh = grp_dsh(a_exp_last, g, a_exp_per_grp, ae);
+      const uint8_t *bg = wr + (uint64_t)g * 36u;
+      acc += grp_term(q8g32_dot_vnni(au8, bg), (int32_t)rd_i16_le(bg + 32u), dsh);
+    }
+    int32_t sh = shift_tab ? shift_tab[r] : shift;
+    int64_t v = sbl_shift_round(acc, sh - ae);
+    if (bias) v += (int64_t)bias[r];
+    out[i] = sbl_sat32(v);
+  }
+}
+
+__attribute__((target("avx2"))) static void
+q8g32_lmhead_dyn_avx2(const int8_t *a_last, const uint8_t *w,
+                      const int32_t *bias, const int32_t *shift_tab,
+                      const uint32_t *row_ids, const int32_t *a_exp_last,
+                      int a_exp_per_grp, int32_t shift, uint32_t n_rows,
+                      uint32_t K, int32_t *out) {
+  uint32_t ng = K / 32u;
+  uint64_t rb = (uint64_t)ng * 36u;
+  int32_t ae = row_max_exp(a_exp_last, ng, a_exp_per_grp);
+
+  for (uint32_t i = 0; i < n_rows; i++) {
+    uint32_t r = row_ids ? row_ids[i] : i;
+    const uint8_t *wr = w + (uint64_t)r * rb;
+    int64_t acc = 0;
+    for (uint32_t g = 0; g < ng; g++) {
+      const int8_t *ag = a_last + (uint64_t)g * 32u;
+      __m256i alo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)ag));
+      __m256i ahi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(ag + 16)));
+      unsigned dsh = grp_dsh(a_exp_last, g, a_exp_per_grp, ae);
+      const uint8_t *bg = wr + (uint64_t)g * 36u;
+      acc += grp_term(q8g32_dot_avx2(alo, ahi, bg), (int32_t)rd_i16_le(bg + 32u), dsh);
+    }
+    int32_t sh = shift_tab ? shift_tab[r] : shift;
+    int64_t v = sbl_shift_round(acc, sh - ae);
+    if (bias) v += (int64_t)bias[r];
+    out[i] = sbl_sat32(v);
+  }
+}
+
 void sbl_k_q4g32_matmul_rq(uint64_t cpu_caps, const int8_t *a, const uint8_t *w,
                            const int32_t *bias, const int32_t *shift_tab,
                            int32_t shift, int32_t bias_shift, uint32_t M,
@@ -441,6 +836,19 @@ void sbl_k_q4g32_matmul_rq(uint64_t cpu_caps, const int8_t *a, const uint8_t *w,
     sbl_k_q4g32_matmul_rq_scalar(a, w, bias, shift_tab, shift, bias_shift, M, N, K, out);
 }
 
+void sbl_k_q4g32_matmul_dyn(uint64_t cpu_caps, const int8_t *a,
+                            const uint8_t *w, const int32_t *bias,
+                            const int32_t *shift_tab, const int32_t *a_exp,
+                            int a_exp_per_grp, int32_t shift, uint32_t M,
+                            uint32_t N, uint32_t K, uint8_t out_dt, void *out) {
+  if (cpu_caps & SBL_CPU_AVX_VNNI)
+    q4g32_matmul_dyn_vnni(a, w, bias, shift_tab, a_exp, a_exp_per_grp, shift, M, N, K, out_dt, out);
+  else if (cpu_caps & SBL_CPU_AVX2)
+    q4g32_matmul_dyn_avx2(a, w, bias, shift_tab, a_exp, a_exp_per_grp, shift, M, N, K, out_dt, out);
+  else
+    sbl_k_q4g32_matmul_dyn_scalar(a, w, bias, shift_tab, a_exp, a_exp_per_grp, shift, M, N, K, out_dt, out);
+}
+
 void sbl_k_q8g32_matmul_rq(uint64_t cpu_caps, const int8_t *a, const uint8_t *w,
                            const int32_t *bias, const int32_t *shift_tab,
                            int32_t shift, int32_t bias_shift, uint32_t M,
@@ -451,6 +859,19 @@ void sbl_k_q8g32_matmul_rq(uint64_t cpu_caps, const int8_t *a, const uint8_t *w,
     q8g32_matmul_rq_avx2(a, w, bias, shift_tab, shift, bias_shift, M, N, K, out);
   else
     sbl_k_q8g32_matmul_rq_scalar(a, w, bias, shift_tab, shift, bias_shift, M, N, K, out);
+}
+
+void sbl_k_q8g32_matmul_dyn(uint64_t cpu_caps, const int8_t *a,
+                            const uint8_t *w, const int32_t *bias,
+                            const int32_t *shift_tab, const int32_t *a_exp,
+                            int a_exp_per_grp, int32_t shift, uint32_t M,
+                            uint32_t N, uint32_t K, uint8_t out_dt, void *out) {
+  if (cpu_caps & SBL_CPU_AVX_VNNI)
+    q8g32_matmul_dyn_vnni(a, w, bias, shift_tab, a_exp, a_exp_per_grp, shift, M, N, K, out_dt, out);
+  else if (cpu_caps & SBL_CPU_AVX2)
+    q8g32_matmul_dyn_avx2(a, w, bias, shift_tab, a_exp, a_exp_per_grp, shift, M, N, K, out_dt, out);
+  else
+    sbl_k_q8g32_matmul_dyn_scalar(a, w, bias, shift_tab, a_exp, a_exp_per_grp, shift, M, N, K, out_dt, out);
 }
 
 void sbl_k_q4g32_lmhead_i32(uint64_t cpu_caps, const int8_t *a_last,
@@ -466,6 +887,20 @@ void sbl_k_q4g32_lmhead_i32(uint64_t cpu_caps, const int8_t *a_last,
     sbl_k_q4g32_lmhead_i32_scalar(a_last, w, bias, shift_tab, row_ids, shift, bias_shift, n_rows, K, out);
 }
 
+void sbl_k_q4g32_lmhead_dyn(uint64_t cpu_caps, const int8_t *a_last,
+                            const uint8_t *w, const int32_t *bias,
+                            const int32_t *shift_tab, const uint32_t *row_ids,
+                            const int32_t *a_exp_last, int a_exp_per_grp,
+                            int32_t shift, uint32_t n_rows, uint32_t K,
+                            int32_t *out) {
+  if (cpu_caps & SBL_CPU_AVX_VNNI)
+    q4g32_lmhead_dyn_vnni(a_last, w, bias, shift_tab, row_ids, a_exp_last, a_exp_per_grp, shift, n_rows, K, out);
+  else if (cpu_caps & SBL_CPU_AVX2)
+    q4g32_lmhead_dyn_avx2(a_last, w, bias, shift_tab, row_ids, a_exp_last, a_exp_per_grp, shift, n_rows, K, out);
+  else
+    sbl_k_q4g32_lmhead_dyn_scalar(a_last, w, bias, shift_tab, row_ids, a_exp_last, a_exp_per_grp, shift, n_rows, K, out);
+}
+
 void sbl_k_q8g32_lmhead_i32(uint64_t cpu_caps, const int8_t *a_last,
                             const uint8_t *w, const int32_t *bias,
                             const int32_t *shift_tab, const uint32_t *row_ids,
@@ -477,6 +912,20 @@ void sbl_k_q8g32_lmhead_i32(uint64_t cpu_caps, const int8_t *a_last,
     q8g32_lmhead_avx2(a_last, w, bias, shift_tab, row_ids, shift, bias_shift, n_rows, K, out);
   else
     sbl_k_q8g32_lmhead_i32_scalar(a_last, w, bias, shift_tab, row_ids, shift, bias_shift, n_rows, K, out);
+}
+
+void sbl_k_q8g32_lmhead_dyn(uint64_t cpu_caps, const int8_t *a_last,
+                            const uint8_t *w, const int32_t *bias,
+                            const int32_t *shift_tab, const uint32_t *row_ids,
+                            const int32_t *a_exp_last, int a_exp_per_grp,
+                            int32_t shift, uint32_t n_rows, uint32_t K,
+                            int32_t *out) {
+  if (cpu_caps & SBL_CPU_AVX_VNNI)
+    q8g32_lmhead_dyn_vnni(a_last, w, bias, shift_tab, row_ids, a_exp_last, a_exp_per_grp, shift, n_rows, K, out);
+  else if (cpu_caps & SBL_CPU_AVX2)
+    q8g32_lmhead_dyn_avx2(a_last, w, bias, shift_tab, row_ids, a_exp_last, a_exp_per_grp, shift, n_rows, K, out);
+  else
+    sbl_k_q8g32_lmhead_dyn_scalar(a_last, w, bias, shift_tab, row_ids, a_exp_last, a_exp_per_grp, shift, n_rows, K, out);
 }
 
 #endif

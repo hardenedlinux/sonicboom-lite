@@ -86,6 +86,7 @@ test: all shared check-freestanding check-license tests/data/manifest.txt \
 	$(BUILD)/test_e2e tests/data
 	$(BUILD)/test_learn
 	$(BUILD)/test_v2
+	python3 tests/test_qwen2_fidelity.py
 	$(BUILD)/fuzz_verify tests/data/a.sblk 200000
 	$(BUILD)/fuzz_verify tests/data/b.sblk 200000
 

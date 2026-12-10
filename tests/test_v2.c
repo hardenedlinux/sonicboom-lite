@@ -139,6 +139,75 @@ static int check_matmul_shape(uint32_t M, uint32_t N, uint32_t K) {
     fail = 1;
   }
 
+  /* Dynamic per-group-32 exponent matmul (I16 & I32 outputs) & LM-head bit-identity. */
+  uint32_t ng = K / 32u;
+  int32_t *a_exp = malloc((size_t)M * ng * sizeof(int32_t));
+  int16_t *o16_ref = malloc((size_t)M * N * sizeof(int16_t));
+  int16_t *o16_avx2 = malloc((size_t)M * N * sizeof(int16_t));
+  int16_t *o16_vnni = malloc((size_t)M * N * sizeof(int16_t));
+  int32_t *o32_ref = malloc((size_t)M * N * sizeof(int32_t));
+  int32_t *o32_avx2 = malloc((size_t)M * N * sizeof(int32_t));
+  int32_t *o32_vnni = malloc((size_t)M * N * sizeof(int32_t));
+  for (size_t i = 0; i < (size_t)M * ng; i++)
+    a_exp[i] = (int32_t)(xr() % 17u) - 4; /* [-4..+12] */
+
+  sbl_k_q4g32_matmul_dyn(SBL_CPU_SCALAR, a, wq4, bias, shifts, a_exp, 1, 18, M, N, K, SBL_I16, o16_ref);
+  sbl_k_q4g32_matmul_dyn(SBL_CPU_AVX2, a, wq4, bias, shifts, a_exp, 1, 18, M, N, K, SBL_I16, o16_avx2);
+  sbl_k_q4g32_matmul_dyn(SBL_CPU_AVX_VNNI, a, wq4, bias, shifts, a_exp, 1, 18, M, N, K, SBL_I16, o16_vnni);
+  if (memcmp(o16_ref, o16_avx2, (size_t)M * N * sizeof(int16_t)) != 0 ||
+      memcmp(o16_ref, o16_vnni, (size_t)M * N * sizeof(int16_t)) != 0) {
+    fprintf(stderr, "FAIL q4g32_dyn I16 mismatch (%ux%ux%u)\n", M, N, K);
+    fail = 1;
+  }
+
+  sbl_k_q4g32_matmul_dyn(SBL_CPU_SCALAR, a, wq4, bias, shifts, a_exp, 1, 18, M, N, K, SBL_I32, o32_ref);
+  sbl_k_q4g32_matmul_dyn(SBL_CPU_AVX2, a, wq4, bias, shifts, a_exp, 1, 18, M, N, K, SBL_I32, o32_avx2);
+  sbl_k_q4g32_matmul_dyn(SBL_CPU_AVX_VNNI, a, wq4, bias, shifts, a_exp, 1, 18, M, N, K, SBL_I32, o32_vnni);
+  if (memcmp(o32_ref, o32_avx2, (size_t)M * N * sizeof(int32_t)) != 0 ||
+      memcmp(o32_ref, o32_vnni, (size_t)M * N * sizeof(int32_t)) != 0) {
+    fprintf(stderr, "FAIL q4g32_dyn I32 mismatch (%ux%ux%u)\n", M, N, K);
+    fail = 1;
+  }
+
+  sbl_k_q8g32_matmul_dyn(SBL_CPU_SCALAR, a, wq8, bias, shifts, a_exp, 1, 22, M, N, K, SBL_I16, o16_ref);
+  sbl_k_q8g32_matmul_dyn(SBL_CPU_AVX2, a, wq8, bias, shifts, a_exp, 1, 22, M, N, K, SBL_I16, o16_avx2);
+  sbl_k_q8g32_matmul_dyn(SBL_CPU_AVX_VNNI, a, wq8, bias, shifts, a_exp, 1, 22, M, N, K, SBL_I16, o16_vnni);
+  if (memcmp(o16_ref, o16_avx2, (size_t)M * N * sizeof(int16_t)) != 0 ||
+      memcmp(o16_ref, o16_vnni, (size_t)M * N * sizeof(int16_t)) != 0) {
+    fprintf(stderr, "FAIL q8g32_dyn I16 mismatch (%ux%ux%u)\n", M, N, K);
+    fail = 1;
+  }
+
+  sbl_k_q8g32_matmul_dyn(SBL_CPU_SCALAR, a, wq8, bias, shifts, a_exp, 1, 22, M, N, K, SBL_I32, o32_ref);
+  sbl_k_q8g32_matmul_dyn(SBL_CPU_AVX2, a, wq8, bias, shifts, a_exp, 1, 22, M, N, K, SBL_I32, o32_avx2);
+  sbl_k_q8g32_matmul_dyn(SBL_CPU_AVX_VNNI, a, wq8, bias, shifts, a_exp, 1, 22, M, N, K, SBL_I32, o32_vnni);
+  if (memcmp(o32_ref, o32_avx2, (size_t)M * N * sizeof(int32_t)) != 0 ||
+      memcmp(o32_ref, o32_vnni, (size_t)M * N * sizeof(int32_t)) != 0) {
+    fprintf(stderr, "FAIL q8g32_dyn I32 mismatch (%ux%ux%u)\n", M, N, K);
+    fail = 1;
+  }
+
+  const int32_t *a_exp_last = a_exp + (size_t)(M - 1u) * ng;
+  sbl_k_q4g32_lmhead_dyn(SBL_CPU_SCALAR, a_last, wq4, bias, shifts, rids, a_exp_last, 1, 18, 4, K, l_ref);
+  sbl_k_q4g32_lmhead_dyn(SBL_CPU_AVX2, a_last, wq4, bias, shifts, rids, a_exp_last, 1, 18, 4, K, l_avx2);
+  sbl_k_q4g32_lmhead_dyn(SBL_CPU_AVX_VNNI, a_last, wq4, bias, shifts, rids, a_exp_last, 1, 18, 4, K, l_vnni);
+  if (memcmp(l_ref, l_avx2, sizeof(l_ref)) != 0 ||
+      memcmp(l_ref, l_vnni, sizeof(l_ref)) != 0) {
+    fprintf(stderr, "FAIL q4g32 lmhead_dyn mismatch (%ux%ux%u)\n", M, N, K);
+    fail = 1;
+  }
+  sbl_k_q8g32_lmhead_dyn(SBL_CPU_SCALAR, a_last, wq8, bias, shifts, rids, a_exp_last, 1, 22, 4, K, l_ref);
+  sbl_k_q8g32_lmhead_dyn(SBL_CPU_AVX2, a_last, wq8, bias, shifts, rids, a_exp_last, 1, 22, 4, K, l_avx2);
+  sbl_k_q8g32_lmhead_dyn(SBL_CPU_AVX_VNNI, a_last, wq8, bias, shifts, rids, a_exp_last, 1, 22, 4, K, l_vnni);
+  if (memcmp(l_ref, l_avx2, sizeof(l_ref)) != 0 ||
+      memcmp(l_ref, l_vnni, sizeof(l_ref)) != 0) {
+    fprintf(stderr, "FAIL q8g32 lmhead_dyn mismatch (%ux%ux%u)\n", M, N, K);
+    fail = 1;
+  }
+
+  free(a_exp);
+  free(o16_ref); free(o16_avx2); free(o16_vnni);
+  free(o32_ref); free(o32_avx2); free(o32_vnni);
   free(a);
   free(wq4);
   free(wq8);

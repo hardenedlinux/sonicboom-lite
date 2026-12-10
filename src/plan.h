@@ -90,8 +90,17 @@ enum sbl_opcode {
    *     shift(i32 [V]|none), row_ids(u32 [N_out]|none);
    * params: p0 shift, p1 bias_shift, p2 K */
   SBL_OP_Q4G32_LMHEAD_I32 = 16,
-  /* final-token LM-head matmul (Q8G32) -> int32 logits over row_ids (or all V) */
+  /* final-token LM-head matmul (Q8G32) -> int32 logits over row_ids (or all V);
+   * optional in[5] = a_exp(i32 [T]) for per-row dynamic activation exponent */
   SBL_OP_Q8G32_LMHEAD_I32 = 17,
+  /* per-row power-of-two exponent for dynamic int8 quantization:
+   * exp[r] = clamp(bit_length(max_k |y[r,k]|) - 7, p0, p1);
+   * in: y(i16|i32 [R,L]); out: exp(i32 [R]); params: p0 min_exp, p1 max_exp */
+  SBL_OP_ROW_EXP = 18,
+  /* per-row dynamic quantization to int8 using exp[r]:
+   * out[r,k] = sat8(shift_round(y[r,k], exp[r]));
+   * in: y(i16|i32 [R,L]), exp(i32 [R]); out: q(i8 [R,L]) */
+  SBL_OP_ROW_QUANT_I8 = 19,
   SBL_OP_MAX_
 };
 

@@ -202,24 +202,27 @@ static int check_qg32_matmul(const struct sbl_plan *p, uint32_t n_buf,
     if (check_i32_range(p, st, n_buf, N, 0, 62)) return -1;
   }
 
+  if (out >= n_buf) return -1;
   if (!is_lmhead) {
     uint32_t aexp = (o->n_in == 5) ? o->in[4] : SBL_NO_BUF;
     if (aexp != SBL_NO_BUF) {
-      int ok_row = (BUF(aexp)->rank == 1 && BUF(aexp)->shape[0] == M);
-      int ok_grp = (BUF(aexp)->rank == 2 && BUF(aexp)->shape[0] == M &&
-                    BUF(aexp)->shape[1] == n_groups);
-      if (!IS(aexp, SBL_I32) || (!ok_row && !ok_grp)) return -1;
-      if (!IS(out, SBL_I8) && !IS(out, SBL_I16) && !IS(out, SBL_I32))
+      if (!IS(aexp, SBL_I32)) return -1;
+      if (!(BUF(aexp)->rank == 1 && BUF(aexp)->shape[0] == M) &&
+          !(BUF(aexp)->rank == 2 && BUF(aexp)->shape[0] == M &&
+            BUF(aexp)->shape[1] == n_groups))
+        return -1;
+      if (BUF(out)->dtype != SBL_I8 && BUF(out)->dtype != SBL_I16 &&
+          BUF(out)->dtype != SBL_I32)
         return -1;
     } else {
-      if (!IS(out, SBL_I8)) return -1;
+      if (BUF(out)->dtype != SBL_I8) return -1;
     }
     if (last_dim(BUF(out)) != N || rows(BUF(out)) != M) return -1;
     *cost += (uint64_t)M * N * K;
   } else {
     uint32_t rids = o->in[4], n_out;
     uint32_t aexp = (o->n_in == 6) ? o->in[5] : SBL_NO_BUF;
-    if (!IS(out, SBL_I32) || BUF(out)->rank != 1) return -1;
+    if (BUF(out)->dtype != SBL_I32 || BUF(out)->rank != 1) return -1;
     n_out = BUF(out)->shape[0];
     if (rids != SBL_NO_BUF) {
       if (!IS(rids, SBL_U32) || BUF(rids)->rank != 1 ||
@@ -230,10 +233,11 @@ static int check_qg32_matmul(const struct sbl_plan *p, uint32_t n_buf,
       return -1;
     }
     if (aexp != SBL_NO_BUF) {
-      int ok_row = (BUF(aexp)->rank == 1 && BUF(aexp)->shape[0] == M);
-      int ok_grp = (BUF(aexp)->rank == 2 && BUF(aexp)->shape[0] == M &&
-                    BUF(aexp)->shape[1] == n_groups);
-      if (!IS(aexp, SBL_I32) || (!ok_row && !ok_grp)) return -1;
+      if (!IS(aexp, SBL_I32)) return -1;
+      if (!(BUF(aexp)->rank == 1 && BUF(aexp)->shape[0] == M) &&
+          !(BUF(aexp)->rank == 2 && BUF(aexp)->shape[0] == M &&
+            BUF(aexp)->shape[1] == n_groups))
+        return -1;
     }
     *cost += (uint64_t)n_out * K;
   }
@@ -252,9 +256,12 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
     return check_matmul(p, n_buf, o, 0, cost);
   case SBL_OP_ADD_RQ: {
     uint32_t y = o->in[1];
-    int ok_i8 = IS(x, SBL_I8) && IS(y, SBL_I8) && IS(out, SBL_I8);
-    int ok_i32 = IS(x, SBL_I32) && IS(y, SBL_I32) && IS(out, SBL_I32);
-    if (o->n_in != 2 || (!ok_i8 && !ok_i32)) return -1;
+    if (o->n_in != 2 || x >= n_buf || y >= n_buf || out >= n_buf) return -1;
+    if (!(BUF(x)->dtype == SBL_I8 && BUF(y)->dtype == SBL_I8 &&
+          BUF(out)->dtype == SBL_I8) &&
+        !(BUF(x)->dtype == SBL_I32 && BUF(y)->dtype == SBL_I32 &&
+          BUF(out)->dtype == SBL_I32))
+      return -1;
     if (!same_shape(BUF(x), BUF(y)) || !same_shape(BUF(x), BUF(out))) return -1;
     if (o->p[2] < 0 || o->p[2] > 62) return -1;
     *cost += sbl_buf_elems(BUF(x));
@@ -298,13 +305,17 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   }
   case SBL_OP_GATHER: {
     uint32_t t = o->in[1];
-    int ok_i8 = (IS(x, SBL_U16) || IS(x, SBL_U32)) && IS(out, SBL_I8);
-    int ok_i32 = IS(x, SBL_U32) && IS(out, SBL_I32);
-    if (o->n_in != 2 || !IS(t, SBL_I8) || (!ok_i8 && !ok_i32)) return -1;
-    if (ok_i32) {
+    if (o->n_in != 2 || x >= n_buf || t >= n_buf || out >= n_buf) return -1;
+    if (BUF(t)->dtype != SBL_I8) return -1;
+    if (BUF(out)->dtype == SBL_I8) {
+      if (BUF(x)->dtype != SBL_U16 && BUF(x)->dtype != SBL_U32) return -1;
+    } else if (BUF(out)->dtype == SBL_I32) {
+      if (BUF(x)->dtype != SBL_U32) return -1;
       if (o->p[0] < -(1 << 24) || o->p[0] > (1 << 24) || o->p[1] < 0 ||
           o->p[1] > 30)
         return -1;
+    } else {
+      return -1;
     }
     if (BUF(x)->rank != 1 || BUF(t)->rank != 2 || BUF(out)->rank != 2) return -1;
     if (BUF(out)->shape[0] != BUF(x)->shape[0] ||
@@ -330,9 +341,11 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
     return 0;
   case SBL_OP_RMSNORM: {
     uint32_t g = o->in[1], L;
-    int ok_i8 = IS(x, SBL_I8) && IS(out, SBL_I8);
-    int ok_i32 = IS(x, SBL_I32) && IS(out, SBL_I32);
-    if (o->n_in != 2 || (!ok_i8 && !ok_i32) || !IS(g, SBL_I32)) return -1;
+    if (o->n_in != 2 || x >= n_buf || g >= n_buf || out >= n_buf) return -1;
+    if (BUF(g)->dtype != SBL_I32) return -1;
+    if (!(BUF(x)->dtype == SBL_I8 && BUF(out)->dtype == SBL_I8) &&
+        !(BUF(x)->dtype == SBL_I32 && BUF(out)->dtype == SBL_I32))
+      return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     L = last_dim(BUF(x));
     if (L == 0 || L > 65535u || !is_const(p, g, n_buf) ||
@@ -347,10 +360,12 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   case SBL_OP_ROPE_NEOX: {
     uint32_t ct = o->in[1], st = o->in[2];
     uint32_t T, H, D, pos_off;
-    int ok_i8 = IS(x, SBL_I8) && IS(out, SBL_I8);
-    int ok_i16 = IS(x, SBL_I16) && IS(out, SBL_I16);
-    if (o->n_in != 3 || (!ok_i8 && !ok_i16) || !IS(ct, SBL_I16) ||
-        !IS(st, SBL_I16))
+    if (o->n_in != 3 || x >= n_buf || ct >= n_buf || st >= n_buf ||
+        out >= n_buf)
+      return -1;
+    if (BUF(ct)->dtype != SBL_I16 || BUF(st)->dtype != SBL_I16) return -1;
+    if (!(BUF(x)->dtype == SBL_I8 && BUF(out)->dtype == SBL_I8) &&
+        !(BUF(x)->dtype == SBL_I16 && BUF(out)->dtype == SBL_I16))
       return -1;
     if (BUF(x)->rank != 2 || !same_shape(BUF(x), BUF(out))) return -1;
     if (!is_const(p, ct, n_buf) || !is_const(p, st, n_buf) ||
@@ -371,9 +386,15 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   }
   case SBL_OP_SWIGLU_RQ: {
     uint32_t up = o->in[1], lut = o->in[2];
-    int ok_i8 = IS(x, SBL_I8) && IS(up, SBL_I8) && IS(out, SBL_I8);
-    int ok_i16 = IS(x, SBL_I16) && IS(up, SBL_I16) && IS(out, SBL_I32);
-    if (o->n_in != 3 || (!ok_i8 && !ok_i16) || !IS(lut, SBL_I16)) return -1;
+    if (o->n_in != 3 || x >= n_buf || up >= n_buf || lut >= n_buf ||
+        out >= n_buf)
+      return -1;
+    if (BUF(lut)->dtype != SBL_I16) return -1;
+    if (!(BUF(x)->dtype == SBL_I8 && BUF(up)->dtype == SBL_I8 &&
+          BUF(out)->dtype == SBL_I8) &&
+        !(BUF(x)->dtype == SBL_I16 && BUF(up)->dtype == SBL_I16 &&
+          BUF(out)->dtype == SBL_I32))
+      return -1;
     if (!same_shape(BUF(x), BUF(up)) || !same_shape(BUF(x), BUF(out))) return -1;
     if (!is_const(p, lut, n_buf) || sbl_buf_elems(BUF(lut)) != 256u) return -1;
     if (o->p[0] < 0 || o->p[0] > 62) return -1;
@@ -383,11 +404,15 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   case SBL_OP_GQA_CAUSAL_ATTN: {
     uint32_t kb = o->in[1], vb = o->in[2], et = o->in[3];
     uint32_t T, Hq, Hkv, D;
-    int ok_i8 = IS(x, SBL_I8) && IS(kb, SBL_I8) && IS(vb, SBL_I8) &&
-                IS(out, SBL_I8);
-    int ok_i16 = IS(x, SBL_I16) && IS(kb, SBL_I16) && IS(vb, SBL_I16) &&
-                 IS(out, SBL_I16);
-    if (o->n_in != 4 || (!ok_i8 && !ok_i16) || !IS(et, SBL_I32)) return -1;
+    if (o->n_in != 4 || x >= n_buf || kb >= n_buf || vb >= n_buf ||
+        et >= n_buf || out >= n_buf)
+      return -1;
+    if (BUF(et)->dtype != SBL_I32) return -1;
+    if (!(BUF(x)->dtype == SBL_I8 && BUF(kb)->dtype == SBL_I8 &&
+          BUF(vb)->dtype == SBL_I8 && BUF(out)->dtype == SBL_I8) &&
+        !(BUF(x)->dtype == SBL_I16 && BUF(kb)->dtype == SBL_I16 &&
+          BUF(vb)->dtype == SBL_I16 && BUF(out)->dtype == SBL_I16))
+      return -1;
     if (BUF(x)->rank != 2 || BUF(kb)->rank != 2 || BUF(vb)->rank != 2 ||
         !same_shape(BUF(x), BUF(out)) || !same_shape(BUF(kb), BUF(vb)))
       return -1;
@@ -423,18 +448,18 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   case SBL_OP_ROW_EXP: {
     uint64_t R;
     uint32_t L;
-    int ok_row, ok_grp;
-    if (o->n_in != 1 || (!IS(x, SBL_I16) && !IS(x, SBL_I32)) ||
-        !IS(out, SBL_I32))
+    if (o->n_in != 1 || x >= n_buf || out >= n_buf) return -1;
+    if ((BUF(x)->dtype != SBL_I16 && BUF(x)->dtype != SBL_I32) ||
+        BUF(out)->dtype != SBL_I32)
       return -1;
     R = rows(BUF(x));
     L = last_dim(BUF(x));
     if (R == 0 || R > UINT32_MAX || L == 0) return -1;
-    ok_row = (BUF(out)->rank == 1 && BUF(out)->shape[0] == (uint32_t)R);
-    ok_grp = (BUF(out)->rank == 2 && BUF(out)->shape[0] == (uint32_t)R &&
-              (L % SBL_GROUP_SIZE) == 0u &&
-              BUF(out)->shape[1] == L / SBL_GROUP_SIZE);
-    if (!ok_row && !ok_grp) return -1;
+    if (!(BUF(out)->rank == 1 && BUF(out)->shape[0] == (uint32_t)R) &&
+        !(BUF(out)->rank == 2 && BUF(out)->shape[0] == (uint32_t)R &&
+          (L % SBL_GROUP_SIZE) == 0u &&
+          BUF(out)->shape[1] == L / SBL_GROUP_SIZE))
+      return -1;
     if (o->p[0] < -24 || o->p[1] > 30 || o->p[0] > o->p[1]) return -1;
     *cost += sbl_buf_elems(BUF(x));
     return 0;
@@ -442,19 +467,19 @@ static int check_op(const struct sbl_plan *p, uint32_t n_buf,
   case SBL_OP_ROW_QUANT_I8: {
     uint32_t e = o->in[1], L;
     uint64_t R;
-    int ok_row, ok_grp;
-    if (o->n_in != 2 || (!IS(x, SBL_I16) && !IS(x, SBL_I32)) ||
-        !IS(e, SBL_I32) || !IS(out, SBL_I8))
+    if (o->n_in != 2 || x >= n_buf || e >= n_buf || out >= n_buf) return -1;
+    if ((BUF(x)->dtype != SBL_I16 && BUF(x)->dtype != SBL_I32) ||
+        BUF(e)->dtype != SBL_I32 || BUF(out)->dtype != SBL_I8)
       return -1;
     if (!same_shape(BUF(x), BUF(out))) return -1;
     R = rows(BUF(x));
     L = last_dim(BUF(x));
     if (R == 0 || R > UINT32_MAX || L == 0) return -1;
-    ok_row = (BUF(e)->rank == 1 && BUF(e)->shape[0] == (uint32_t)R);
-    ok_grp = (BUF(e)->rank == 2 && BUF(e)->shape[0] == (uint32_t)R &&
-              (L % SBL_GROUP_SIZE) == 0u &&
-              BUF(e)->shape[1] == L / SBL_GROUP_SIZE);
-    if (!ok_row && !ok_grp) return -1;
+    if (!(BUF(e)->rank == 1 && BUF(e)->shape[0] == (uint32_t)R) &&
+        !(BUF(e)->rank == 2 && BUF(e)->shape[0] == (uint32_t)R &&
+          (L % SBL_GROUP_SIZE) == 0u &&
+          BUF(e)->shape[1] == L / SBL_GROUP_SIZE))
+      return -1;
     *cost += sbl_buf_elems(BUF(x));
     return 0;
   }

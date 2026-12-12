@@ -14,13 +14,23 @@ SPHINCS+-BLAKE2s-128s via build/sbl-sign.
 
 Zero torch/safetensors pip dependencies (uses Python 3 stdlib + numpy).
 
+With --lm-ids the LM head is physically sliced to those rows: only the
+candidate rows are quantized and stored (no runtime row-id table), and the
+plan's score vector is one entry per candidate, in the same order.
+
 Usage:
   python3 tools/pack_qwen2_sbm.py \\
     --base model.safetensors \\
     [--adapter adapter.safetensors --adapter-config adapter_config.json] \\
     [--save-merged merged.safetensors] \\
     --sk boom.sk --out-prefix qwen25-0.5b \\
-    [--quant both|int4|int8] [--seq 64] [--lm-ids 2138,11798]
+    [--quant both|int4|int8] [--seq 64] [--lm-ids 2138,11798] \\
+    [--vocab-remap vocab_remap.json]
+
+--vocab-remap maps --lm-ids from the original vocabulary to the base model's
+(pruned) vocabulary using new_to_old. Input token ids passed to the packed
+model are likewise ids in the base model's vocabulary, so a caller feeding
+ids from the original tokenizer remaps them with the same file.
 """
 
 import argparse
@@ -282,6 +292,10 @@ def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
 def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=1000000.0):
     """Build a high-fidelity SBLP v2 Plan for Qwen2-architecture safetensors weights.
 
+    lm_ids, when given, are row ids into the embedding table (which is also
+    the tied LM head). The head is sliced to exactly those rows and the plan
+    stores no runtime row-id table; scores come out in lm_ids order.
+
     Fixed-point conventions (integer-only, zero clipping on Qwen2.5 outliers):
       - Residual stream x: int32 Q12 (1/4096, range +/-524,288), exact ADD_RQ [1,1,0].
       - Embedding table: int8 with exact GATHER rescaling into int32 Q12.
@@ -421,6 +435,11 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
     x_final = add_rmsnorm(x, weights["model.norm.weight"])
     xf_q, xf_exp = quant_act(x_final)
     lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
+    if lm_ids:
+        sel = np.asarray(lm_ids, dtype=np.int64)
+        assert sel.ndim == 1 and sel.size > 0 and int(sel.max()) < lm_w.shape[0]
+        lm_w = lm_w[sel]
+    n_out = lm_w.shape[0]
     wb, bi32, sh, _ = qfn(
         lm_w,
         act_scale=2.0 ** (-F_RES),
@@ -428,17 +447,11 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
         for_lmhead=True,
         dyn_out_bits=F_LOGIT,
     )
-    lm_wc = p.const_bytes(F.U8, [V, (H // 32) * blk_bytes], wb)
-    lm_sc = p.const_bytes(F.I32, [V], sh.tobytes())
-    if lm_ids:
-        rids_c = p.const_buf(F.U32, [len(lm_ids)], lm_ids)
-        n_out = len(lm_ids)
-    else:
-        rids_c = None
-        n_out = V
+    lm_wc = p.const_bytes(F.U8, [n_out, (H // 32) * blk_bytes], wb)
+    lm_sc = p.const_bytes(F.I32, [n_out], sh.tobytes())
     logits = p.op(
         op_lm,
-        [xf_q, lm_wc, None, lm_sc, rids_c, xf_exp],
+        [xf_q, lm_wc, None, lm_sc, None, xf_exp],
         p.arena_buf(F.I32, [n_out]),
         [0, 0, H],
     )
@@ -465,11 +478,32 @@ def main():
     ap.add_argument("--out-prefix", required=True, help="Output prefix (emits <prefix>-i4.sbm / -i8.sbm)")
     ap.add_argument("--quant", choices=["both", "int4", "int8"], default="both")
     ap.add_argument("--seq", type=int, default=64, help="Fixed input token sequence length")
-    ap.add_argument("--lm-ids", default="", help="Optional comma-separated static candidate token IDs")
+    ap.add_argument("--lm-ids", default="",
+                    help="Optional comma-separated candidate token IDs in the base "
+                         "model's vocabulary (rows kept in the tied head)")
+    ap.add_argument("--vocab-remap", default="",
+                    help="Optional vocab_remap.json (new_to_old) mapping --lm-ids "
+                         "from the original vocabulary to the base model's vocabulary")
     args = ap.parse_args()
 
     lm_ids = [int(x) for x in args.lm_ids.split(",") if x.strip()] if args.lm_ids else None
     merged = load_merged_weights(args.base, args.adapter or None, args.adapter_config or None)
+    if args.vocab_remap:
+        with open(args.vocab_remap, "r", encoding="utf-8") as f:
+            new_to_old = json.load(f)["new_to_old"]
+        old2new = {int(o): i for i, o in enumerate(new_to_old)}
+        vocab = merged["model.embed_tokens.weight"].shape[0]
+        if vocab != len(new_to_old):
+            raise SystemExit(
+                f"--vocab-remap has {len(new_to_old)} entries but {args.base} has "
+                f"a {vocab}-row embedding table")
+        if lm_ids is not None:
+            missing = [i for i in lm_ids if i not in old2new]
+            if missing:
+                raise SystemExit(f"--lm-ids not in the pruned vocabulary: {missing}")
+            lm_ids = [old2new[i] for i in lm_ids]
+        print(f"[pack] vocab remap: {len(new_to_old)} rows, "
+              f"lm rows {lm_ids if lm_ids is not None else '-'}")
     if args.save_merged:
         write_safetensors_f32(args.save_merged, merged)
         print(f"[pack] saved merged F32 safetensors: {args.save_merged}")

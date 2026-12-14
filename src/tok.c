@@ -384,37 +384,45 @@ static int tok_pair(const struct sbl_tok_meta *t, uint32_t a, uint32_t b,
   return 0;
 }
 
-static uint32_t tok_merge_word(const struct sbl_tok_meta *t, uint32_t *ids,
-                               uint32_t wlen) {
-  uint32_t bound = wlen;
-  for (uint32_t pass = 0; pass < bound; pass++) {
+/*@ requires \valid(ids + (0 .. max_ids - 1));
+*/
+static size_t tok_merge_word(const struct sbl_tok_meta *t, uint32_t *ids,
+                             size_t off, size_t wlen, size_t max_ids) {
+  size_t bound = wlen;
+  if (off > max_ids) return 0u;
+  if (wlen > max_ids - off) return 0u;
+  for (size_t pass = 0; pass < bound; pass++) {
     uint32_t best_rank = 0, ba = 0, bb = 0, bm = 0;
     int found = 0;
-    for (uint32_t k = 0; k + 1u < wlen; k++) {
-      uint32_t r, m;
-      if (tok_pair(t, ids[k], ids[k + 1u], &r, &m)) {
+    for (size_t k = 0; k + 1u < wlen; k++) {
+      size_t p0 = off + k, p1 = p0 + 1u;
+      uint32_t r = 0, m = 0;
+      if (p0 >= max_ids || p1 >= max_ids) return 0u;
+      if (tok_pair(t, ids[p0], ids[p1], &r, &m)) {
         if (!found || r < best_rank) {
           found = 1;
           best_rank = r;
-          ba = ids[k];
-          bb = ids[k + 1u];
+          ba = ids[p0];
+          bb = ids[p1];
           bm = m;
         }
       }
     }
     if (!found) break;
     {
-      uint32_t out = 0, k = 0;
+      size_t out = 0, k = 0;
       while (k < wlen) {
-        if (k + 1u < wlen && ids[k] == ba && ids[k + 1u] == bb) {
-          ids[out] = bm;
-          out++;
-          k += 2u;
-        } else {
-          ids[out] = ids[k];
-          out++;
-          k++;
+        size_t p0 = off + k, p1 = p0 + 1u;
+        size_t po = off + out;
+        int merged = 0;
+        if (p0 >= max_ids || po >= max_ids) return 0u;
+        if (k + 1u < wlen) {
+          if (p1 >= max_ids) return 0u;
+          merged = (ids[p0] == ba && ids[p1] == bb);
         }
+        ids[po] = merged ? bm : ids[p0];
+        out++;
+        k += merged ? 2u : 1u;
       }
       wlen = out;
     }
@@ -435,13 +443,18 @@ int sbl_tok_tokenize(const struct sbl_tok_meta *t, const char *text, size_t len,
 
   while (i < len) {
     size_t j = tok_pretoken(s, len, i);
-    uint32_t wlen, k;
+    size_t wlen, k;
     if (j <= i || j > len) return SBL_E_FORMAT;
-    wlen = (uint32_t)(j - i);
-    if ((size_t)wlen > max_ids - out) return SBL_E_MEM;
-    for (k = 0; k < wlen; k++)
-      ids[out + (size_t)k] = t->byte_map[(uint8_t)text[i + (size_t)k]];
-    wlen = tok_merge_word(t, ids + out, wlen);
+    wlen = j - i;
+    if (out > max_ids) return SBL_E_MEM;
+    if (wlen > max_ids - out) return SBL_E_MEM;
+    for (k = 0; k < wlen; k++) {
+      size_t pos = i + k;
+      if (pos >= len) return SBL_E_FORMAT;
+      if (out + k >= max_ids) return SBL_E_MEM;
+      ids[out + k] = t->byte_map[(uint8_t)text[pos]];
+    }
+    wlen = tok_merge_word(t, ids, out, wlen, max_ids);
     out += (size_t)wlen;
     i = j;
   }

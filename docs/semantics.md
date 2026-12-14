@@ -101,3 +101,22 @@ The plan contract for an eval package: input 0 is `U32 [seq_len]`; there is a
 `GATHER` over a table with `vocab_size` rows reading input 0; output is
 `I32 [n_classes]`. The final head reads the last window position, so one
 fixed-window forward is the verdict (no autoregression).
+
+Class order is fixed: the packer/trainer write row 0 = `benign`, then the
+attack categories, then a reserved row. This implementation uses `benign,
+anomaly, credential-access, defense-evasion, discovery, execution,
+exfiltration, lateral-movement, persistence, privilege-escalation, other`
+(11 rows; `other` has no weight).
+
+Confidence is integer-only: with `s = scores[top1] - scores[top2]` (clamped to
+`[0, 2^31-1]`),
+`conf = min(conf_max, conf_min + ((s * conf_mul) >> conf_shift))`, so it is in
+`[conf_min, conf_max]` and ties give `conf_min`. `sbl_format_verdict` writes
+
+```
+(verdict (v 1) (attack <#t|#f>) (category <name>) (conf <50..100>) (truncated <#t|#f>))
+```
+
+`attack` is `top1 != 0`, `category` is the top-1 class name and `truncated`
+comes from `SBL_EVAL_F_TRUNCATED`. The call returns the byte count excluding
+the NUL and `SBL_E_MEM` (leaving `buf[0] = 0`) if `cap` is too small.

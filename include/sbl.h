@@ -98,8 +98,13 @@ int sbl_choose(const sbl_model *m, const sbl_tensor *context,
  * (left pad; keep_head_tail on overflow; fail_closed rejects overflow), runs
  * one fixed-window forward, and sets SBL_EVAL_F_TRUNCATED when the input was
  * truncated.  Both are deterministic and use the signed tables only.
- * out->scores must have room for the packaged class count (typically 11);
- * out->choice receives its argmax (ties to the lowest index). */
+ *
+ * sbl_format_verdict() writes
+ *   (verdict (v 1) (attack #t|#f) (category <name>) (conf <50..100>)
+ *    (truncated #t|#f))
+ * and returns the byte count excluding the NUL, or SBL_E_MEM if cap is too
+ * small.  out->scores must have room for the packaged class count (typically
+ * 11); out->choice receives its argmax (ties to the lowest index). */
 #define SBL_HAS_EVAL_TEXT 1u
 #define SBL_EVAL_F_TRUNCATED (1u << 0)
 
@@ -110,6 +115,8 @@ int sbl_eval_ids(const sbl_model *m, const uint32_t *ids, size_t n_ids,
                  sbl_arena scratch, sbl_result *out, uint32_t *out_flags);
 int sbl_eval_text(const sbl_model *m, const char *text, size_t len,
                   sbl_arena scratch, sbl_result *out, uint32_t *out_flags);
+int sbl_format_verdict(const sbl_model *m, const sbl_result *res,
+                       uint32_t eval_flags, char *buf, size_t cap);
 
 /* Worst-case multiply-accumulates of one plan run (per option for a cross
  *    encoder), so a caller can decide whether it may run synchronously. */

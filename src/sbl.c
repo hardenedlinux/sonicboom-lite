@@ -363,6 +363,14 @@ int sbl_eval_text(const sbl_model *m, const char *text, size_t len,
   return eval_window(m, tokens, n_tokens, scratch, out, out_flags);
 }
 
+int sbl_format_verdict(const sbl_model *m, const sbl_result *res,
+                       uint32_t eval_flags, char *buf, size_t cap) {
+  if (!m || m->magic != SBL_MODEL_MAGIC || !m->tok.valid || !res ||
+      !res->scores)
+    return SBL_E_ARG;
+  return sbl_tok_format_verdict(&m->tok, res->scores, eval_flags, buf, cap);
+}
+
 uint64_t sbl_cost(const sbl_model *m) {
   if (!m || m->magic != SBL_MODEL_MAGIC) return 0;
   return m->plan.cost;

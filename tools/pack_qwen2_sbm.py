@@ -31,6 +31,12 @@ Usage:
 (pruned) vocabulary using new_to_old. Input token ids passed to the packed
 model are likewise ids in the base model's vocabulary, so a caller feeding
 ids from the original tokenizer remaps them with the same file.
+
+With --tokenizer and --verdict-head the package carries the signed SBTK v1
+meta section (byte-level BPE tokenizer, window policy, class names and
+fixed-point confidence calibration) and the final head is an N-class linear
+verdict head instead of the vocabulary LM head. That is the sbl_eval_text /
+sbl_format_verdict package shape; --seq defaults to 138 for it.
 """
 
 import argparse
@@ -46,6 +52,23 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sblfmt as F  # noqa: E402
+
+# Fixed verdict class order for the SBTK eval package. Row 0 is benign; the
+# ten attack categories are the corpus taxonomy, sorted; row 10 is a reserved
+# "other" row with no weight. The same list is the training label order.
+VERDICT_CLASSES = [
+    "benign",
+    "anomaly",
+    "credential-access",
+    "defense-evasion",
+    "discovery",
+    "execution",
+    "exfiltration",
+    "lateral-movement",
+    "persistence",
+    "privilege-escalation",
+    "other",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -289,12 +312,32 @@ def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
     return blk.reshape(N, ng * 36).tobytes(), bias_i32, shifts.astype("<i4"), bias_shift
 
 
-def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=1000000.0):
+def load_verdict_head(path):
+    """Read a verdict head safetensors: 'weight' [N,H] plus 'bias' [N]."""
+    st = SafeTensorsFile(path)
+    wname = "weight" if st.has("weight") else "verdict_head.weight"
+    bname = "bias" if st.has("bias") else "verdict_head.bias"
+    if not st.has(wname) or not st.has(bname):
+        raise SystemExit(f"{path}: expected tensors 'weight' and 'bias'")
+    w = st.load_f32(wname)
+    b = st.load_f32(bname)
+    if w.ndim != 2 or b.shape != (w.shape[0],):
+        raise SystemExit(f"{path}: bad head shapes weight={w.shape} bias={b.shape}")
+    return w, b
+
+
+def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=1000000.0,
+                     verdict_head=None):
     """Build a high-fidelity SBLP v2 Plan for Qwen2-architecture safetensors weights.
 
     lm_ids, when given, are row ids into the embedding table (which is also
     the tied LM head). The head is sliced to exactly those rows and the plan
     stores no runtime row-id table; scores come out in lm_ids order.
+
+    verdict_head=(W, bias), when given, replaces the LM head with a linear
+    N-class classifier on the final hidden state, and the plan output is the
+    N int32 scores. The final position is the newest real token by window
+    policy construction, so one forward yields the verdict.
 
     Fixed-point conventions (integer-only, zero clipping on Qwen2.5 outliers):
       - Residual stream x: int32 Q12 (1/4096, range +/-524,288), exact ADD_RQ [1,1,0].
@@ -434,24 +477,36 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
 
     x_final = add_rmsnorm(x, weights["model.norm.weight"])
     xf_q, xf_exp = quant_act(x_final)
-    lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
-    if lm_ids:
-        sel = np.asarray(lm_ids, dtype=np.int64)
-        assert sel.ndim == 1 and sel.size > 0 and int(sel.max()) < lm_w.shape[0]
-        lm_w = lm_w[sel]
+    head_bias = None
+    if verdict_head is not None:
+        if lm_ids:
+            raise ValueError("verdict_head and lm_ids are mutually exclusive")
+        lm_w, head_bias = verdict_head
+        if lm_w.ndim != 2 or lm_w.shape[1] != H:
+            raise ValueError(f"verdict head must be [N,{H}], got {lm_w.shape}")
+        if head_bias.shape != (lm_w.shape[0],):
+            raise ValueError("verdict head bias shape mismatch")
+    else:
+        lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
+        if lm_ids:
+            sel = np.asarray(lm_ids, dtype=np.int64)
+            assert sel.ndim == 1 and sel.size > 0 and int(sel.max()) < lm_w.shape[0]
+            lm_w = lm_w[sel]
     n_out = lm_w.shape[0]
     wb, bi32, sh, _ = qfn(
         lm_w,
         act_scale=2.0 ** (-F_RES),
         out_scale=2.0 ** (-F_LOGIT),
+        bias_f32=head_bias,
         for_lmhead=True,
         dyn_out_bits=F_LOGIT,
     )
     lm_wc = p.const_bytes(F.U8, [n_out, (H // 32) * blk_bytes], wb)
+    bc = p.const_bytes(F.I32, [n_out], bi32.tobytes()) if bi32 is not None else None
     lm_sc = p.const_bytes(F.I32, [n_out], sh.tobytes())
     logits = p.op(
         op_lm,
-        [xf_q, lm_wc, None, lm_sc, None, xf_exp],
+        [xf_q, lm_wc, bc, lm_sc, None, xf_exp],
         p.arena_buf(F.I32, [n_out]),
         [0, 0, H],
     )
@@ -477,16 +532,48 @@ def main():
                     help="Path to sbl-sign binary")
     ap.add_argument("--out-prefix", required=True, help="Output prefix (emits <prefix>-i4.sbm / -i8.sbm)")
     ap.add_argument("--quant", choices=["both", "int4", "int8"], default="both")
-    ap.add_argument("--seq", type=int, default=64, help="Fixed input token sequence length")
+    ap.add_argument("--seq", type=int, default=None,
+                    help="Fixed input token sequence length (default 64; 138 with --tokenizer)")
     ap.add_argument("--lm-ids", default="",
                     help="Optional comma-separated candidate token IDs in the base "
                          "model's vocabulary (rows kept in the tied head)")
     ap.add_argument("--vocab-remap", default="",
                     help="Optional vocab_remap.json (new_to_old) mapping --lm-ids "
                          "from the original vocabulary to the base model's vocabulary")
+    ap.add_argument("--tokenizer", default="",
+                    help="tokenizer.json; embeds the signed SBTK v1 meta section")
+    ap.add_argument("--verdict-head", default="",
+                    help="verdict head safetensors ('weight' [N,H], 'bias' [N]); "
+                         "replaces the LM head with an N-class linear classifier")
+    ap.add_argument("--window-policy", choices=["keep_head_tail", "fail_closed"],
+                    default="keep_head_tail")
+    ap.add_argument("--head-keep", type=int, default=24,
+                    help="keep_head_tail: number of leading tokens kept on overflow")
+    ap.add_argument("--pad-token", default=" log",
+                    help="raw text of the left-pad token (must be one vocabulary token)")
+    ap.add_argument("--classes", default="",
+                    help="comma-separated verdict class names, row order; "
+                         "defaults to the fixed corpus taxonomy")
+    ap.add_argument("--conf-min", type=int, default=50)
+    ap.add_argument("--conf-max", type=int, default=100)
+    ap.add_argument("--conf-mul", type=lambda s: int(s, 0), default=0,
+                    help="fixed-point confidence scale (decimal or 0x hex)")
+    ap.add_argument("--conf-shift", type=int, default=0)
     args = ap.parse_args()
 
     lm_ids = [int(x) for x in args.lm_ids.split(",") if x.strip()] if args.lm_ids else None
+    class_names = ([c.strip() for c in args.classes.split(",") if c.strip()]
+                   if args.classes else list(VERDICT_CLASSES))
+    if args.tokenizer and not args.verdict_head:
+        raise SystemExit("--tokenizer requires --verdict-head (eval packages carry both)")
+    if args.verdict_head and not args.tokenizer:
+        raise SystemExit("--verdict-head requires --tokenizer (its scores are the verdict)")
+    verdict_head = load_verdict_head(args.verdict_head) if args.verdict_head else None
+    if verdict_head is not None and verdict_head[0].shape[0] != len(class_names):
+        raise SystemExit(
+            f"--verdict-head has {verdict_head[0].shape[0]} rows but "
+            f"{len(class_names)} class names are configured")
+    seq_len = args.seq if args.seq is not None else (138 if args.tokenizer else 64)
     merged = load_merged_weights(args.base, args.adapter or None, args.adapter_config or None)
     if args.vocab_remap:
         with open(args.vocab_remap, "r", encoding="utf-8") as f:
@@ -515,11 +602,20 @@ def main():
             with open(sig_p, "rb") as sf:
                 return sf.read()
 
+        meta = b""
+        if args.tokenizer:
+            meta = F.build_sbtk_meta(
+                args.tokenizer, seq_len, args.pad_token, args.window_policy,
+                args.head_keep, class_names, args.conf_min, args.conf_max,
+                args.conf_mul, args.conf_shift)
+            print(f"[pack] SBTK meta: {len(meta)} B, classes={class_names}")
+
         modes = ["int4", "int8"] if args.quant == "both" else [args.quant]
         for mode in modes:
             suffix = "i4" if mode == "int4" else "i8"
-            plan = build_qwen2_plan(merged, args.seq, mode, lm_ids=lm_ids)
-            pkg, h = F.finish(plan, sign_fn)
+            plan = build_qwen2_plan(merged, seq_len, mode, lm_ids=lm_ids,
+                                    verdict_head=verdict_head)
+            pkg, h = F.finish(plan, sign_fn, meta=meta)
             out_path = f"{args.out_prefix}-{suffix}.sbm"
             with open(out_path, "wb") as f:
                 f.write(pkg)

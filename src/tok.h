@@ -82,4 +82,10 @@ int sbl_tok_tokenize(const struct sbl_tok_meta *t, const char *text, size_t len,
 int sbl_tok_make_window(const struct sbl_tok_meta *t, const uint32_t *ids,
                         size_t n_ids, uint32_t *win, uint32_t *truncated);
 
+/* Canonical verdict S-expression.  Returns bytes written excluding NUL, or
+ * SBL_E_ARG / SBL_E_MEM / SBL_E_FORMAT. */
+int sbl_tok_format_verdict(const struct sbl_tok_meta *t,
+                           const int32_t *scores, uint32_t eval_flags,
+                           char *buf, size_t cap);
+
 #endif /* SBL_TOK_H */

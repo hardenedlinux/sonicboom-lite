@@ -118,6 +118,7 @@ static void test_eval_and_format(const sbl_model *m) {
   int32_t s1[11], s2[11];
   uint32_t flags1 = 0xffffffffu, flags2 = 0;
   size_t sm = 0, mm = 0;
+  char v1[160];
   uint32_t ids[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
   uint8_t *scratch;
   sbl_arena arena;
@@ -174,6 +175,44 @@ static void test_eval_and_format(const sbl_model *m) {
     rc = sbl_eval_text(m, big, 200, arena, &r1, &flags1);
     CHECK(rc == SBL_OK, "eval_text overlong rc=%d", rc);
     CHECK((flags1 & SBL_EVAL_F_TRUNCATED) != 0, "text overflow truncated");
+  }
+
+  /* Exact canonical verdict strings (conf_mul=64, conf_shift=6). */
+  {
+    struct {
+      int32_t sc[3];
+      uint32_t flags;
+      const char *want;
+    } fc[] = {
+        {{100, 0, 0}, 0,
+         "(verdict (v 1) (attack #f) (category benign) (conf 100) (truncated #f))"},
+        {{0, 100, 0}, SBL_EVAL_F_TRUNCATED,
+         "(verdict (v 1) (attack #t) (category execution) (conf 100) (truncated #t))"},
+        {{0, 0, 100}, 0,
+         "(verdict (v 1) (attack #t) (category other) (conf 100) (truncated #f))"},
+        {{5, 5, 0}, 0,
+         "(verdict (v 1) (attack #f) (category benign) (conf 50) (truncated #f))"},
+        {{0, 8, 0}, 0,
+         "(verdict (v 1) (attack #t) (category execution) (conf 58) (truncated #f))"},
+        {{-5, -2, -9}, 0,
+         "(verdict (v 1) (attack #t) (category execution) (conf 53) (truncated #f))"},
+    };
+    for (size_t c = 0; c < sizeof(fc) / sizeof(fc[0]); c++) {
+      sbl_result r;
+      int want_n = (int)strlen(fc[c].want);
+      int n;
+      r.scores = fc[c].sc;
+      r.choice = 0;
+      memset(v1, 0x5a, sizeof(v1));
+      n = sbl_format_verdict(m, &r, fc[c].flags, v1, sizeof(v1));
+      CHECK(n == want_n, "verdict case %zu n=%d want %d", c, n, want_n);
+      CHECK(strcmp(v1, fc[c].want) == 0, "verdict case %zu got '%s'", c, v1);
+      /* Too small: flagged, buffer cleared. */
+      memset(v1, 0x5a, sizeof(v1));
+      CHECK(sbl_format_verdict(m, &r, fc[c].flags, v1, 10) == SBL_E_MEM,
+            "verdict case %zu small cap", c);
+      CHECK(v1[0] == 0, "verdict case %zu small cap clears", c);
+    }
   }
 
   free(scratch);
@@ -263,6 +302,8 @@ int main(int argc, char **argv) {
               "tokenize without meta");
         CHECK(sbl_eval_text(u.m, "a", 1, (sbl_arena){NULL, 0}, &r, NULL) ==
                   SBL_E_ARG, "eval_text without meta");
+        CHECK(sbl_format_verdict(u.m, &r, 0, NULL, 0) == SBL_E_ARG,
+              "format_verdict without meta");
       } else {
         fprintf(stderr, "note: %s/a.sblk not available, skipped legacy check\n", base);
       }

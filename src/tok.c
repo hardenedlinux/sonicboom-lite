@@ -485,3 +485,98 @@ int sbl_tok_make_window(const struct sbl_tok_meta *t, const uint32_t *ids,
   return SBL_OK;
 }
 
+static int tok_put(char *buf, size_t cap, size_t *pos, const char *s, size_t n) {
+  if (*pos > cap || n > cap - *pos) return 0;
+  for (size_t i = 0; i < n; i++) buf[*pos + i] = s[i];
+  *pos += n;
+  return 1;
+}
+
+int sbl_tok_format_verdict(const struct sbl_tok_meta *t,
+                           const int32_t *scores, uint32_t eval_flags,
+                           char *buf, size_t cap) {
+  int32_t best, second;
+  uint32_t best_i = 0, i, conf;
+  int have_second = 0;
+  int64_t margin;
+  uint64_t scaled;
+  const uint8_t *name;
+  uint32_t nlen;
+  char tmp[4];
+  uint32_t tn = 0;
+  size_t pos = 0;
+
+  if (!t || !t->valid || !scores || (!buf && cap != 0) || t->n_classes == 0)
+    return SBL_E_ARG;
+  if (cap != 0) buf[0] = 0;
+
+  best = scores[0];
+  second = 0;
+  for (i = 1; i < t->n_classes; i++) {
+    int32_t v = scores[i];
+    if (v > best) {
+      second = best;
+      have_second = 1;
+      best = v;
+      best_i = i;
+    } else if (!have_second || v > second) {
+      second = v;
+      have_second = 1;
+    }
+  }
+  if (!have_second) second = best;
+  margin = (int64_t)best - (int64_t)second;
+  if (margin < 0) margin = 0;
+  if (margin > 0x7fffffff) margin = 0x7fffffff;
+  scaled = (uint64_t)margin * (uint64_t)t->conf_mul;
+  if (t->conf_shift != 0) scaled >>= (unsigned)t->conf_shift;
+  if (scaled > 1000000u) scaled = 1000000u;
+  conf = t->conf_min + (uint32_t)scaled;
+  if (conf > t->conf_max) conf = t->conf_max;
+
+  if (best_i >= t->n_classes) return SBL_E_FORMAT;
+  name = t->class_name[best_i];
+  nlen = t->class_name_len[best_i];
+  if (!name || nlen == 0) return SBL_E_FORMAT;
+
+  {
+    uint32_t v = conf;
+    do {
+      tmp[tn] = (char)('0' + (char)(v % 10u));
+      tn++;
+      v /= 10u;
+    } while (v != 0 && tn < sizeof(tmp));
+  }
+
+  if (!tok_put(buf, cap, &pos, "(verdict (v 1) (attack ",
+               sizeof("(verdict (v 1) (attack ") - 1u))
+    goto mem;
+  {
+    const char *flag = best_i != 0 ? "#t" : "#f";
+    if (!tok_put(buf, cap, &pos, flag, 2)) goto mem;
+  }
+  if (!tok_put(buf, cap, &pos, ") (category ", sizeof(") (category ") - 1u))
+    goto mem;
+  if (!tok_put(buf, cap, &pos, (const char *)name, (size_t)nlen)) goto mem;
+  if (!tok_put(buf, cap, &pos, ") (conf ", sizeof(") (conf ") - 1u)) goto mem;
+  while (tn != 0) {
+    tn--;
+    if (!tok_put(buf, cap, &pos, &tmp[tn], 1)) goto mem;
+  }
+  if (!tok_put(buf, cap, &pos, ") (truncated ",
+               sizeof(") (truncated ") - 1u))
+    goto mem;
+  {
+    const char *flag =
+        (eval_flags & SBL_EVAL_F_TRUNCATED) != 0 ? "#t" : "#f";
+    if (!tok_put(buf, cap, &pos, flag, 2)) goto mem;
+  }
+  if (!tok_put(buf, cap, &pos, "))", 2)) goto mem;
+  if (pos >= cap) goto mem;
+  buf[pos] = 0;
+  return (int)pos;
+
+mem:
+  if (cap != 0) buf[0] = 0;
+  return SBL_E_MEM;
+}

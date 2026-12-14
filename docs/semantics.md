@@ -43,3 +43,61 @@ Under the load-time checks, no intermediate value exceeds the range of the C typ
 
 ## Package (.sbm / SBLK v2)
 `BLAKE2s-256` over everything before the trailing 7856-byte **SPHINCS+-BLAKE2s-128s** (FIPS 205 / SLH-DSA) post-quantum signature; the signature signs that 32-byte hash. `sbl_load` copies the package into model memory first and checks only the copy.
+
+## Embedded tokenizer and verdict meta (SBTK v1)
+A package whose `meta_len` is nonzero carries a signed **SBTK v1** section
+starting with a fixed 1120-byte little-endian header. The meta is inside the
+signed body; corrupting it therefore fails the signature check before parsing
+(a correctly signed but inconsistent meta fails with `SBL_E_FORMAT`). A package
+with `meta_len == 0` has no tokenizer; `sbl_has_tokenizer` returns 0 and the
+`eval_text` API returns `SBL_E_ARG`.
+
+Header fields (byte offsets): `magic` 0 = `0x4b544253` ("SBTK"), `version` 4 =
+1, `hdr_bytes` 6 = 1120, `flags` 8 = 0, `vocab_size` 12, `n_merges` 16,
+`seq_len` 20 (1..4096), `pad_token_id` 24, `bos_token_id` 28 and `eos_token_id`
+32 (`0xffffffff` = absent), `window_policy` 36, `head_keep_tokens` 40,
+`vocab_off`/`vocab_len` 44/48, `merges_off`/`merges_len` 52/56,
+`verdict_off`/`verdict_len` 60/64, `n_classes` 68 (1..32),
+`class_off`/`class_len` 72/76, `calib_off`/`calib_len` 80/84 (16),
+`reserved[2]` 88/92 = 0, `byte_map[256]` 96..1120.
+
+- `vocab`: `vocab_size` NUL-terminated token strings (1..255 bytes), in id
+  order; ids are contiguous `0..vocab_size-1`.
+- `byte_map[256]`: byte -> base token id; every value must be `< vocab_size`.
+- `merges`: `n_merges` 16-byte entries `left u32, right u32, merged u32,
+  rank u32`, sorted by `(left, right)` and strictly increasing; all ids are
+  `< vocab_size` and `rank < n_merges`. This is the Qwen2/GPT-2 rank table:
+  per pass, the minimum-rank pair is merged at all non-overlapping positions.
+- `class_off`/`class_len` and `calib_off` lie inside the verdict block. Class
+  names are length-prefixed (`[a-z0-9-]`, 1..31 bytes), one per class in score
+  order; the blob is consumed exactly by `n_classes` names. Calibration is
+  four u32: `conf_min`, `conf_max`, `conf_mul`, `conf_shift` with
+  `50 <= conf_min <= conf_max <= 100` and `conf_shift <= 31`.
+- All offsets are 8-byte aligned, at or after the header, inside the meta, and
+  the vocab/merges/verdict regions do not overlap.
+
+Tokenization (`sbl_tokenize`) is byte-level BPE with the Qwen2 pre-tokenizer
+(the GPT-2 contractions and letter/number/symbol/whitespace alternatives).
+Bytes are mapped through the byte-level alphabet to `byte_map` ids, merged
+per pre-token with the rank table, and written one id per output slot
+(`max_ids >= len(text)`); no windowing or padding is applied.
+
+The pre-tokenizer is defined on bytes: ASCII letters and digits take the
+regex letter/number classes, and every other byte (including non-ASCII UTF-8
+bytes) is a symbol.  This is exactly the Qwen2/GPT-2 pipeline for the ASCII
+event-stream corpus.  Text mixing non-ASCII letters with adjacent ASCII
+punctuation can pre-tokenize differently from a code-point regex; arbitrary
+byte sequences are therefore checked against the byte-domain reference, while
+the corpus and the ASCII/UTF-8 edge set are checked against HF token-for-token.
+
+Window policy (`sbl_eval_ids`, `sbl_eval_text`):
+- `0` fail_closed: an input longer than `seq_len` is `SBL_E_INPUT`.
+- `1` keep_head_tail: the first `head_keep_tokens` ids and the last
+  `seq_len - head_keep_tokens` ids form the window, the final position is the
+  newest real token, and `SBL_EVAL_F_TRUNCATED` is set. Shorter inputs are
+  left-padded with `pad_token_id` (no flag).
+
+The plan contract for an eval package: input 0 is `U32 [seq_len]`; there is a
+`GATHER` over a table with `vocab_size` rows reading input 0; output is
+`I32 [n_classes]`. The final head reads the last window position, so one
+fixed-window forward is the verdict (no autoregression).

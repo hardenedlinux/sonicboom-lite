@@ -88,6 +88,29 @@ int sbl_load(sbl_model **out, const uint8_t *pkg, size_t len,
 int sbl_choose(const sbl_model *m, const sbl_tensor *context,
                const sbl_options *opts, sbl_arena scratch, sbl_result *out);
 
+/* Embedded tokenizer / structured verdict support (SBTK meta, format v1).
+ *
+ * A package may carry a signed binary tokenizer and an 11-class verdict head.
+ * sbl_query_mem() includes a fixed scratch reserve for the window and token
+ * buffer when the package has meta; sbl_eval_text() returns SBL_E_MEM if the
+ * caller's scratch cannot hold the input.  sbl_tokenize() is pure: it applies
+ * no windowing or padding.  sbl_eval_ids() applies the packaged window policy
+ * (left pad; keep_head_tail on overflow; fail_closed rejects overflow), runs
+ * one fixed-window forward, and sets SBL_EVAL_F_TRUNCATED when the input was
+ * truncated.  Both are deterministic and use the signed tables only.
+ * out->scores must have room for the packaged class count (typically 11);
+ * out->choice receives its argmax (ties to the lowest index). */
+#define SBL_HAS_EVAL_TEXT 1u
+#define SBL_EVAL_F_TRUNCATED (1u << 0)
+
+int sbl_has_tokenizer(const sbl_model *m);
+int sbl_tokenize(const sbl_model *m, const char *text, size_t len,
+                 uint32_t *ids, size_t max_ids, size_t *n_ids);
+int sbl_eval_ids(const sbl_model *m, const uint32_t *ids, size_t n_ids,
+                 sbl_arena scratch, sbl_result *out, uint32_t *out_flags);
+int sbl_eval_text(const sbl_model *m, const char *text, size_t len,
+                  sbl_arena scratch, sbl_result *out, uint32_t *out_flags);
+
 /* Worst-case multiply-accumulates of one plan run (per option for a cross
  *    encoder), so a caller can decide whether it may run synchronously. */
 uint64_t sbl_cost(const sbl_model *m);

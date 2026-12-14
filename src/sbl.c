@@ -9,6 +9,7 @@
 #include "pkg.h"
 #include "plan.h"
 #include "spx_b2s.h"
+#include "tok.h"
 
 _Static_assert(sizeof(struct sbl_pkg_hdr) == 64, "package header layout");
 
@@ -19,6 +20,7 @@ struct sbl_model {
   uint32_t pkg_len;
   uint64_t cpu_caps;
   uint8_t pkg_hash[32];
+  struct sbl_tok_meta tok; /* points into the package copy below */
   struct sbl_plan plan;
   /* followed by: verifier workspace, then the package copy (8-aligned) */
 };
@@ -72,7 +74,8 @@ int sbl_query_mem(const uint8_t *pkg, size_t len, size_t *model_mem,
   if (ws == 0) return SBL_E_FORMAT;
   *model_mem = align8(sizeof(struct sbl_model)) + align8((size_t)ws * 4u) +
                align8(len) + 8u /* base alignment slack */;
-  *scratch_mem = (size_t)h.scratch_mem + 8u;
+  *scratch_mem = (size_t)h.scratch_mem +
+                 (h.meta_len != 0 ? (size_t)SBL_TOK_EVAL_RESERVE : 0u) + 8u;
   return SBL_OK;
 }
 
@@ -132,6 +135,34 @@ int sbl_load(sbl_model **out, const uint8_t *pkg, size_t len,
                        ws_words);
   if (rc) return rc;
   if (m->plan.hdr->arena_bytes != h.scratch_mem) return SBL_E_PLAN;
+
+  m->tok.valid = 0;
+  if (h.meta_len != 0) {
+    const struct sbl_plan_hdr *ph = m->plan.hdr;
+    const struct sbl_buf_desc *ib, *ob;
+    int saw_gather = 0;
+
+    rc = sbl_tok_parse(&m->tok, copy + h.meta_off, h.meta_len);
+    if (rc) return rc;
+    ib = &m->plan.buf[ph->input0];
+    ob = &m->plan.buf[ph->output];
+    if (ib->dtype != SBL_U32 || ib->rank != 1 ||
+        ib->shape[0] != m->tok.seq_len)
+      return SBL_E_FORMAT;
+    if (ob->dtype != SBL_I32 || ob->rank != 1 ||
+        ob->shape[0] != m->tok.n_classes)
+      return SBL_E_FORMAT;
+    for (uint32_t i = 0; i < ph->n_op; i++) {
+      const struct sbl_op_desc *o = &m->plan.op[i];
+      if (o->opcode == SBL_OP_GATHER && o->in[0] == ph->input0) {
+        const struct sbl_buf_desc *tb = &m->plan.buf[o->in[1]];
+        if (tb->shape[0] != m->tok.vocab_size) return SBL_E_FORMAT;
+        saw_gather = 1;
+        break;
+      }
+    }
+    if (!saw_gather) return SBL_E_FORMAT;
+  }
 
   m->pkg_len = (uint32_t)len;
   m->cpu_caps = cpu_caps;
@@ -230,6 +261,106 @@ int sbl_choose(const sbl_model *m, const sbl_tensor *context,
     if (out->scores[i] > out->scores[out->choice]) out->choice = i;
   for (int i = 0; i < 32; i++) out->pkg_hash[i] = m->pkg_hash[i];
   return SBL_OK;
+}
+
+int sbl_has_tokenizer(const sbl_model *m) {
+  if (!m || m->magic != SBL_MODEL_MAGIC) return 0;
+  return m->tok.valid ? 1 : 0;
+}
+
+int sbl_tokenize(const sbl_model *m, const char *text, size_t len,
+                 uint32_t *ids, size_t max_ids, size_t *n_ids) {
+  if (!m || m->magic != SBL_MODEL_MAGIC || !m->tok.valid) return SBL_E_ARG;
+  return sbl_tok_tokenize(&m->tok, text, len, ids, max_ids, n_ids);
+}
+
+/* Build the window after the plan arena, run once, and copy the scores. */
+static int eval_window(const sbl_model *m, const uint32_t *ids, size_t n_ids,
+                       sbl_arena scratch, sbl_result *out, uint32_t *out_flags) {
+  const struct sbl_plan *p;
+  const struct sbl_plan_hdr *h;
+  const struct sbl_buf_desc *ob;
+  uint8_t *arena;
+  size_t off, avail, wbytes, seq_bytes;
+  uint32_t *win;
+  uint32_t trunc;
+  int rc;
+
+  if (!m || m->magic != SBL_MODEL_MAGIC || !m->tok.valid || !out ||
+      !out->scores || (!ids && n_ids != 0) || !scratch.base)
+    return SBL_E_ARG;
+  p = &m->plan;
+  h = p->hdr;
+  arena = (uint8_t *)(((uintptr_t)scratch.base + 7u) & ~(uintptr_t)7u);
+  off = (size_t)(arena - scratch.base);
+  if (off > scratch.size) return SBL_E_MEM;
+  avail = scratch.size - off;
+  if (avail < h->arena_bytes) return SBL_E_MEM;
+  seq_bytes = (size_t)m->tok.seq_len * 4u;
+  wbytes = (seq_bytes + 7u) & ~(size_t)7u;
+  if (avail - h->arena_bytes < wbytes) return SBL_E_MEM;
+  win = (uint32_t *)(void *)(arena + h->arena_bytes);
+
+  rc = sbl_tok_make_window(&m->tok, ids, n_ids, win, &trunc);
+  if (rc) return rc;
+  rc = sbl_plan_run_ex(p, m->cpu_caps, arena, h->arena_bytes, win, seq_bytes,
+                       0, 0, 0, 0, 0, 0);
+  if (rc) return rc;
+
+  ob = &p->buf[h->output];
+  if (ob->dtype != SBL_I32 || ob->rank != 1 ||
+      ob->shape[0] != m->tok.n_classes)
+    return SBL_E_PLAN;
+  {
+    const int32_t *scores =
+        (const int32_t *)(const void *)(arena + ob->offset);
+    for (uint32_t i = 0; i < m->tok.n_classes; i++) out->scores[i] = scores[i];
+  }
+  out->choice = 0;
+  for (uint32_t i = 1; i < m->tok.n_classes; i++)
+    if (out->scores[i] > out->scores[out->choice]) out->choice = i;
+  for (int i = 0; i < 32; i++) out->pkg_hash[i] = m->pkg_hash[i];
+  if (out_flags)
+    *out_flags = (trunc != 0) ? SBL_EVAL_F_TRUNCATED : 0u;
+  return SBL_OK;
+}
+
+int sbl_eval_ids(const sbl_model *m, const uint32_t *ids, size_t n_ids,
+                 sbl_arena scratch, sbl_result *out, uint32_t *out_flags) {
+  return eval_window(m, ids, n_ids, scratch, out, out_flags);
+}
+
+int sbl_eval_text(const sbl_model *m, const char *text, size_t len,
+                  sbl_arena scratch, sbl_result *out, uint32_t *out_flags) {
+  const struct sbl_plan_hdr *h;
+  uint8_t *arena;
+  size_t off, avail, seq_bytes, wbytes, tok_bytes, cap;
+  uint32_t *tokens;
+  size_t n_tokens = 0;
+  int rc;
+
+  if (!m || m->magic != SBL_MODEL_MAGIC || !m->tok.valid || !out ||
+      !out->scores || (!text && len != 0) || !scratch.base)
+    return SBL_E_ARG;
+  if (len > 0x7fffffffu) return SBL_E_MEM;
+  h = m->plan.hdr;
+  arena = (uint8_t *)(((uintptr_t)scratch.base + 7u) & ~(uintptr_t)7u);
+  off = (size_t)(arena - scratch.base);
+  if (off > scratch.size) return SBL_E_MEM;
+  avail = scratch.size - off;
+  if (avail < h->arena_bytes) return SBL_E_MEM;
+  avail -= h->arena_bytes;
+  seq_bytes = (size_t)m->tok.seq_len * 4u;
+  wbytes = (seq_bytes + 7u) & ~(size_t)7u;
+  if (avail < wbytes) return SBL_E_MEM;
+  avail -= wbytes;
+  tok_bytes = avail & ~(size_t)3u;
+  cap = tok_bytes / 4u;
+  if (len > cap) return SBL_E_MEM;
+  tokens = (uint32_t *)(void *)(arena + h->arena_bytes + wbytes);
+  rc = sbl_tok_tokenize(&m->tok, text, len, tokens, cap, &n_tokens);
+  if (rc) return rc;
+  return eval_window(m, tokens, n_tokens, scratch, out, out_flags);
 }
 
 uint64_t sbl_cost(const sbl_model *m) {

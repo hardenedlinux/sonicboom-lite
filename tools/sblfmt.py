@@ -6,11 +6,21 @@ define. This is the reference writer; SonicBoom's compiler must produce the
 same bytes for the same plan."""
 
 import hashlib
+import json
 import struct
 
 I8, I32, U16, U32, I16, U8 = 1, 2, 3, 4, 5, 6
 ARENA, CONST = 0, 1
 NO_BUF = 0xFFFFFFFF
+
+# Embedded tokenizer / verdict meta (SBTK v1), see src/tok.h.
+SBTK_MAGIC = 0x4B544253
+SBTK_VERSION = 1
+SBTK_HDR_BYTES = 1120
+SBTK_ABSENT = 0xFFFFFFFF
+SBTK_WIN_FAIL_CLOSED = 0
+SBTK_WIN_KEEP_HEAD_TAIL = 1
+SBTK_MERGE_BYTES = 16
 
 OP = dict(
     MATMUL_RQ=1, MATMUL_I32=2, ADD_RQ=3, LUT8=4, SOFTMAX=5,
@@ -185,3 +195,161 @@ def build_package(plan_bytes, data_bytes, arena_bytes, sign, meta=b""):
 def finish(plan, sign, meta=b""):
     pb = plan.serialize()
     return build_package(pb, bytes(plan.data), _align(plan.arena, 8), sign, meta)
+
+
+def bytes_to_unicode():
+    """GPT-2/Qwen2 byte-level alphabet: byte -> printable unicode symbol."""
+    bs = (list(range(ord("!"), ord("~") + 1)) +
+          list(range(ord("¡"), ord("¬") + 1)) +
+          list(range(ord("®"), ord("ÿ") + 1)))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, map(chr, cs)))
+
+
+def build_sbtk_meta(tokenizer_json, seq_len, pad_token_text, window_policy,
+                    head_keep, class_names, conf_min=50, conf_max=100,
+                    conf_mul=0, conf_shift=0):
+    """Serialize the signed SBTK v1 meta section (src/tok.h layout).
+
+    The tokenizer must be a Qwen2/GPT-2 byte-level BPE JSON with contiguous
+    ids and a full 256-symbol byte alphabet.  `pad_token_text` is raw text
+    (e.g. " log") that must encode to one vocabulary token.  `class_names`
+    are the fixed verdict rows in score order; class 0 is benign.
+    """
+    with open(tokenizer_json, "r", encoding="utf-8") as f:
+        tok = json.load(f)
+    model = tok.get("model", {})
+    vocab = model.get("vocab")
+    if not isinstance(vocab, dict) or not vocab:
+        raise ValueError("tokenizer.json: model.vocab missing")
+    if model.get("type") != "BPE":
+        raise ValueError("tokenizer.json: only BPE models are supported")
+    V = len(vocab)
+    if V > 65536:
+        raise ValueError(f"vocab size {V} exceeds 65536")
+    if sorted(vocab.values()) != list(range(V)):
+        raise ValueError("tokenizer.json: vocabulary ids are not contiguous 0..V-1")
+
+    b2u = bytes_to_unicode()
+    try:
+        byte_map = [vocab[b2u[b]] for b in range(256)]
+    except KeyError as e:
+        raise ValueError(f"tokenizer.json: missing byte symbol {e!s}")
+
+    raw_merges = model.get("merges", [])
+    if len(raw_merges) > 65535:
+        raise ValueError("too many merges")
+    entries = []
+    seen = set()
+    for rank, mg in enumerate(raw_merges):
+        if isinstance(mg, list):
+            if len(mg) != 2:
+                raise ValueError(f"merge {rank}: expected a pair")
+            a, b = mg
+        else:
+            parts = str(mg).split(" ")
+            if len(parts) != 2:
+                raise ValueError(f"merge {rank}: expected 'A B'")
+            a, b = parts
+        if a not in vocab or b not in vocab or (a + b) not in vocab:
+            raise ValueError(f"merge {rank}: token not in vocabulary")
+        key = (vocab[a], vocab[b])
+        if key in seen:
+            raise ValueError(f"merge {rank}: duplicate pair {key}")
+        seen.add(key)
+        entries.append((vocab[a], vocab[b], vocab[a + b], rank))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    merges_blob = b"".join(struct.pack("<4I", *e) for e in entries)
+
+    by_id = [None] * V
+    for token_str, tid in vocab.items():
+        by_id[tid] = token_str
+    vb = bytearray()
+    for tid in range(V):
+        raw = by_id[tid].encode("utf-8")
+        if not (1 <= len(raw) <= 255):
+            raise ValueError(f"token {tid}: length {len(raw)} out of range")
+        vb += raw + b"\0"
+    vocab_blob = bytes(vb)
+
+    pad_str = "".join(b2u[b] for b in pad_token_text.encode("utf-8"))
+    if pad_str not in vocab:
+        raise ValueError(f"pad token {pad_token_text!r} ({pad_str!r}) is not one vocabulary token")
+    pad_id = vocab[pad_str]
+
+    names = list(class_names)
+    if not (1 <= len(names) <= 32):
+        raise ValueError("class_names: expected 1..32 entries")
+    names_blob = bytearray()
+    for name in names:
+        nb = name.encode("ascii")
+        if not (1 <= len(nb) <= 31):
+            raise ValueError(f"class name {name!r}: length out of range")
+        if any(not (("a" <= chr(c) <= "z") or ("0" <= chr(c) <= "9") or c == 45)
+               for c in nb):
+            raise ValueError(f"class name {name!r}: only [a-z0-9-] is allowed")
+        names_blob += bytes([len(nb)]) + nb
+    names_blob = bytes(names_blob)
+
+    if window_policy == "fail_closed":
+        pol = SBTK_WIN_FAIL_CLOSED
+    elif window_policy == "keep_head_tail":
+        pol = SBTK_WIN_KEEP_HEAD_TAIL
+    else:
+        raise ValueError(f"unknown window policy {window_policy!r}")
+    if not (0 <= head_keep <= seq_len):
+        raise ValueError("head_keep out of range")
+    if pol == SBTK_WIN_KEEP_HEAD_TAIL and head_keep >= seq_len:
+        raise ValueError("head_keep must leave at least one newest token")
+    if not (1 <= seq_len <= 4096):
+        raise ValueError("seq_len out of range")
+    if not (50 <= conf_min <= conf_max <= 100):
+        raise ValueError("confidence bounds out of range")
+    if not (0 <= conf_shift <= 31) or not (0 <= conf_mul <= 0xFFFFFFFF):
+        raise ValueError("calibration out of range")
+
+    off = SBTK_HDR_BYTES
+    vocab_off = off
+    off += len(vocab_blob)
+    off = _align(off, 8)
+    if entries:
+        merges_off = off
+        off += len(merges_blob)
+    else:
+        merges_off = 0
+    off = _align(off, 8)
+    verdict_off = off
+    class_off = off
+    off += len(names_blob)
+    off = _align(off, 8)
+    calib_off = off
+    off += 16
+    verdict_len = off - verdict_off
+    if off > 0xFFFFFFFF:
+        raise ValueError("meta section too large")
+
+    head = struct.pack("<IHH", SBTK_MAGIC, SBTK_VERSION, SBTK_HDR_BYTES)
+    body = struct.pack(
+        "<22I", 0, V, len(entries), seq_len, pad_id, SBTK_ABSENT,
+        SBTK_ABSENT, pol, head_keep, vocab_off, len(vocab_blob), merges_off,
+        len(merges_blob), verdict_off, verdict_len, len(names), class_off,
+        len(names_blob), calib_off, 16, 0, 0)
+    bm = struct.pack("<256I", *byte_map)
+    hdr = head + body + bm
+    assert len(hdr) == SBTK_HDR_BYTES, len(hdr)
+
+    meta = bytearray(off)
+    meta[0:SBTK_HDR_BYTES] = hdr
+    meta[vocab_off:vocab_off + len(vocab_blob)] = vocab_blob
+    if entries:
+        meta[merges_off:merges_off + len(merges_blob)] = merges_blob
+    meta[class_off:class_off + len(names_blob)] = names_blob
+    meta[calib_off:calib_off + 16] = struct.pack("<4I", conf_min, conf_max,
+                                                 conf_mul, conf_shift)
+    return bytes(meta)

@@ -326,8 +326,83 @@ def load_verdict_head(path):
     return w, b
 
 
+def load_verdict_mlp(path):
+    """Read a 2-layer verdict MLP head safetensors: w1 [HID,H], b1 [HID],
+    w2 [N,HID], b2 [N].  HID must be a multiple of 32."""
+    st = SafeTensorsFile(path)
+    for name in ("w1", "b1", "w2", "b2"):
+        if not st.has(name):
+            raise SystemExit(f"{path}: expected tensors 'w1','b1','w2','b2'")
+    w1 = st.load_f32("w1")
+    b1 = st.load_f32("b1")
+    w2 = st.load_f32("w2")
+    b2 = st.load_f32("b2")
+    if (w1.ndim != 2 or w1.shape[0] % 32 != 0 or b1.shape != (w1.shape[0],) or
+            w2.ndim != 2 or w2.shape[1] != w1.shape[0] or b2.shape != (w2.shape[0],)):
+        raise SystemExit(
+            f"{path}: bad MLP head shapes w1={w1.shape} b1={b1.shape} "
+            f"w2={w2.shape} b2={b2.shape}")
+    return w1, b1, w2, b2
+
+
+def pack_mlp_layer1_a(w1_f32, b1_f32, fixed_exp, hidden_bits):
+    """Exact packer quantization for the fixed-scale 896->HID MATMUL_RQ
+    verdict layer (ReLU).  Returns (w1_q int8 [HID,H], bias_i32, mults,
+    shifts); requant factor is mult / 2^(31 + shift)."""
+    w1 = np.asarray(w1_f32, dtype=np.float32)
+    b1 = np.asarray(b1_f32, dtype=np.float32)
+    hid, H = w1.shape
+    E = int(fixed_exp)
+    F_H1 = int(hidden_bits)
+    w1_q = np.zeros((hid, H), dtype=np.int8)
+    mults = np.zeros(hid, dtype=np.int32)
+    shifts = np.zeros(hid, dtype=np.int32)
+    bias1 = np.zeros(hid, dtype=np.int32)
+    bias_bound = 2147483647 - H * 16384
+    for n in range(hid):
+        row = w1[n].astype(np.float64)
+        wmax = float(np.max(np.abs(row))) if row.size else 0.0
+        if wmax <= 1e-30:
+            w_scale = 0.5 * (2.0 ** (-(E - 12 + F_H1)))
+            w1_q[n] = 0
+        else:
+            w_scale = wmax / 127.0
+            w1_q[n] = np.clip(np.round(row / w_scale), -127, 127).astype(np.int8)
+        p_target = w_scale * (2.0 ** (E - 12 + F_H1))
+        # Requant factor = p_target = mult / 2^(31 + shift), with
+        # mult in [2^30, INT32_MAX] and shift in [0, 31].
+        s_lo = int(math.ceil(math.log2(0.5 / p_target)))
+        s_hi = int(math.floor(
+            math.log2((2.0 ** 31 - 1.0) / (p_target * (2.0 ** 31)))))
+        s_lo = max(0, s_lo)
+        s_hi = min(31, s_hi)
+        p_mult = 0
+        sh = s_hi
+        while sh >= s_lo:
+            cand = int(round(p_target * (2.0 ** (31 + sh))))
+            if (1 << 30) <= cand <= 2147483647:
+                p_mult = cand
+                break
+            sh -= 1
+        if p_mult == 0:
+            raise ValueError(
+                f"MLP layer1 row {n}: p={p_target:.6g} not representable "
+                f"for E={E}, F_H1={F_H1}; adjust --mlp-fixed-exp/--mlp-hidden-bits")
+        mults[n] = p_mult
+        shifts[n] = sh
+        base = w_scale * (2.0 ** (E - 12))
+        bq = int(round(float(b1[n]) / base)) if base != 0 else 0
+        if abs(bq) > bias_bound:
+            raise ValueError(
+                f"MLP layer1 row {n}: bias_i32={bq} exceeds verifier bound {bias_bound}")
+        bias1[n] = bq
+    return w1_q, bias1, mults, shifts
+
+
 def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=1000000.0,
-                     verdict_head=None):
+                     verdict_head=None, verdict_mlp=None, fold_rmsnorm=False,
+                     num_layers=None, ffn_keep_mask=None, mlp_mode="a",
+                     mlp_hidden_bits=5, mlp_fixed_exp=8):
     """Build a high-fidelity SBLP v2 Plan for Qwen2-architecture safetensors weights.
 
     lm_ids, when given, are row ids into the embedding table (which is also
@@ -369,6 +444,29 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
     op_mm = "Q4G32_MATMUL_RQ" if is_q4 else "Q8G32_MATMUL_RQ"
     op_lm = "Q4G32_LMHEAD_I32" if is_q4 else "Q8G32_LMHEAD_I32"
     blk_bytes = 18 if is_q4 else 36
+    if verdict_head is not None and verdict_mlp is not None:
+        raise ValueError("verdict_head and verdict_mlp are mutually exclusive")
+    if mlp_mode not in ("a", "b"):
+        raise ValueError(f"unknown mlp_mode {mlp_mode!r}")
+    use_layers = n_layers if num_layers is None else int(num_layers)
+    if use_layers < 1 or use_layers > n_layers:
+        raise ValueError(f"num_layers={use_layers} outside 1..{n_layers}")
+    masks = {}
+    if ffn_keep_mask:
+        for k, v in ffn_keep_mask.items():
+            li = int(k)
+            if li < 0 or li >= use_layers:
+                continue
+            idx = np.asarray(v, dtype=np.int64)
+            if idx.ndim != 1 or idx.size == 0:
+                raise ValueError(f"ffn mask layer {li}: empty or non-list")
+            if idx.size % 32 != 0:
+                raise ValueError(f"ffn mask layer {li}: size {idx.size} not %32")
+            if idx.size >= ffn or idx.min() < 0 or idx.max() >= ffn:
+                raise ValueError(f"ffn mask layer {li}: index outside 0..{ffn - 1}")
+            if np.unique(idx).size != idx.size:
+                raise ValueError(f"ffn mask layer {li}: duplicate indices")
+            masks[li] = idx
 
     F_RES = 12    # residual stream: int32 Q12 (1/4096)
     F_QKV = 7     # Q/K/V & attention: int16 Q7 (1/128)
@@ -426,7 +524,13 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
 
     def add_rmsnorm(inp, g_f32):
         # nq is Q8, gamma is Q14 -> nq*gamma is Q22; shift=10 -> int32 Q12.
-        g_i32 = np.clip(np.round(g_f32 * 16384.0), -(1 << 23), (1 << 23)).astype("<i4")
+        # With --fold-rmsnorm the gamma has been folded into the following
+        # columns (or is supplied as a unit vector), so emit a unit gamma
+        # constant (16384) and leave the runtime RMSNORM op unchanged.
+        if fold_rmsnorm:
+            g_i32 = np.full(len(g_f32), 16384, dtype="<i4")
+        else:
+            g_i32 = np.clip(np.round(g_f32 * 16384.0), -(1 << 23), (1 << 23)).astype("<i4")
         gc = p.const_bytes(F.I32, [len(g_i32)], g_i32.tobytes())
         return p.op("RMSNORM", [inp, gc], p.arena_buf(F.I32, list(inp.shape)), [22 - F_RES, rms_eps_q16])
 
@@ -436,9 +540,12 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
         q = p.op("ROW_QUANT_I8", [y, exp], p.arena_buf(F.I8, list(y.shape)))
         return q, exp
 
-    def add_linear(a_q, a_exp, w_name, f_in, f_out, out_dt, b_name=None):
-        wf = weights[w_name]
+    def add_linear(a_q, a_exp, w_name, f_in, f_out, out_dt, b_name=None,
+                   wf_override=None, fold_gamma=None):
+        wf = wf_override if wf_override is not None else weights[w_name]
         bf = weights[b_name] if (b_name and b_name in weights) else None
+        if fold_rmsnorm and fold_gamma is not None:
+            wf = wf * fold_gamma[None, :]
         N, K = wf.shape
         wb, bi32, sh, _ = qfn(
             wf,
@@ -452,13 +559,16 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
         sc = p.const_bytes(F.I32, [N], sh.tobytes())
         return p.op(op_mm, [a_q, wc, bc, sc, a_exp], p.arena_buf(out_dt, [seq_len, N]), [0, 0, K])
 
-    for l in range(n_layers):
+    for l in range(use_layers):
         pref = f"model.layers.{l}"
-        xn = add_rmsnorm(x, weights[f"{pref}.input_layernorm.weight"])
+        gin = weights[f"{pref}.input_layernorm.weight"]
+        gpost = weights[f"{pref}.post_attention_layernorm.weight"]
+        xn = add_rmsnorm(x, gin)
         xn_q, xn_exp = quant_act(xn)
-        q = add_linear(xn_q, xn_exp, f"{pref}.self_attn.q_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.q_proj.bias")
-        k = add_linear(xn_q, xn_exp, f"{pref}.self_attn.k_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.k_proj.bias")
-        v = add_linear(xn_q, xn_exp, f"{pref}.self_attn.v_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.v_proj.bias")
+        fold_in = gin if fold_rmsnorm else None
+        q = add_linear(xn_q, xn_exp, f"{pref}.self_attn.q_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.q_proj.bias", fold_gamma=fold_in)
+        k = add_linear(xn_q, xn_exp, f"{pref}.self_attn.k_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.k_proj.bias", fold_gamma=fold_in)
+        v = add_linear(xn_q, xn_exp, f"{pref}.self_attn.v_proj.weight", F_RES, F_QKV, F.I16, f"{pref}.self_attn.v_proj.bias", fold_gamma=fold_in)
         qr = p.op("ROPE_NEOX", [q, cos_c, sin_c], p.arena_buf(F.I16, [seq_len, H]), [hq, head_dim, 0])
         kr = p.op("ROPE_NEOX", [k, cos_c, sin_c], p.arena_buf(F.I16, [seq_len, kv_dim]), [hkv, head_dim, 0])
         att = p.op("GQA_CAUSAL_ATTN", [qr, kr, v, exp_c], p.arena_buf(F.I16, [seq_len, H]), [hq, hkv, head_dim, qk_shift])
@@ -466,55 +576,132 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
         o = add_linear(att_q, att_exp, f"{pref}.self_attn.o_proj.weight", F_QKV, F_RES, F.I32)
         x = p.op("ADD_RQ", [x, o], p.arena_buf(F.I32, [seq_len, H]), [1, 1, 0])
 
-        xn2 = add_rmsnorm(x, weights[f"{pref}.post_attention_layernorm.weight"])
+        xn2 = add_rmsnorm(x, gpost)
         xn2_q, xn2_exp = quant_act(xn2)
-        gate = add_linear(xn2_q, xn2_exp, f"{pref}.mlp.gate_proj.weight", F_RES, F_MLP, F.I16)
-        up = add_linear(xn2_q, xn2_exp, f"{pref}.mlp.up_proj.weight", F_RES, F_MLP, F.I16)
-        sw = p.op("SWIGLU_RQ", [gate, up, sig_c], p.arena_buf(F.I32, [seq_len, ffn]), [2 * F_MLP - F_SW])
+        fold_post = gpost if fold_rmsnorm else None
+        keep = masks.get(l)
+        if keep is not None:
+            ffn_l = int(keep.size)
+            gate_w = weights[f"{pref}.mlp.gate_proj.weight"][keep, :]
+            up_w = weights[f"{pref}.mlp.up_proj.weight"][keep, :]
+            down_w = weights[f"{pref}.mlp.down_proj.weight"][:, keep]
+        else:
+            ffn_l = ffn
+            gate_w = up_w = down_w = None
+        gate = add_linear(xn2_q, xn2_exp, f"{pref}.mlp.gate_proj.weight", F_RES, F_MLP, F.I16, wf_override=gate_w, fold_gamma=fold_post)
+        up = add_linear(xn2_q, xn2_exp, f"{pref}.mlp.up_proj.weight", F_RES, F_MLP, F.I16, wf_override=up_w, fold_gamma=fold_post)
+        sw = p.op("SWIGLU_RQ", [gate, up, sig_c], p.arena_buf(F.I32, [seq_len, ffn_l]), [2 * F_MLP - F_SW])
         sw_q, sw_exp = quant_act(sw)
-        down = add_linear(sw_q, sw_exp, f"{pref}.mlp.down_proj.weight", F_SW, F_RES, F.I32)
+        down = add_linear(sw_q, sw_exp, f"{pref}.mlp.down_proj.weight", F_SW, F_RES, F.I32, wf_override=down_w)
         x = p.op("ADD_RQ", [x, down], p.arena_buf(F.I32, [seq_len, H]), [1, 1, 0])
 
-    x_final = add_rmsnorm(x, weights["model.norm.weight"])
-    xf_q, xf_exp = quant_act(x_final)
-    head_bias = None
-    if verdict_head is not None:
+    final_gamma = weights["model.norm.weight"]
+    x_final = add_rmsnorm(x, final_gamma)
+
+    if verdict_mlp is not None:
+        w1, b1, w2, b2 = verdict_mlp
         if lm_ids:
-            raise ValueError("verdict_head and lm_ids are mutually exclusive")
-        lm_w, head_bias = verdict_head
-        if lm_w.ndim != 2 or lm_w.shape[1] != H:
-            raise ValueError(f"verdict head must be [N,{H}], got {lm_w.shape}")
-        if head_bias.shape != (lm_w.shape[0],):
-            raise ValueError("verdict head bias shape mismatch")
+            raise ValueError("verdict_mlp and lm_ids are mutually exclusive")
+        if w1.ndim != 2 or w1.shape[1] != H or b1.shape != (w1.shape[0],):
+            raise ValueError(f"verdict MLP layer1 must be [HID,{H}], got {w1.shape}")
+        if w2.ndim != 2 or w2.shape[1] != w1.shape[0] or b2.shape != (w2.shape[0],):
+            raise ValueError("verdict MLP layer2 shape mismatch")
+        hid = w1.shape[0]
+        w1 = w1.astype(np.float32)
+        if fold_rmsnorm:
+            w1 = w1 * final_gamma[None, :]
+        b1 = b1.astype(np.float32)
+        w2 = w2.astype(np.float32)
+        b2 = b2.astype(np.float32)
+        F_H1 = int(mlp_hidden_bits)
+        if mlp_mode == "a":
+            # Literal fixed-scale MATMUL_RQ(act=relu) path: x_final int32 Q12 ->
+            # ROW_EXP with constant exponent E -> ROW_QUANT_I8 fixed scale ->
+            # MATMUL_RQ per-row requant tables, ReLU -> i8 hidden @ 2^-F_H1.
+            E = int(mlp_fixed_exp)
+            exp1 = p.op("ROW_EXP", [x_final], p.arena_buf(F.I32, [seq_len]), [E, E])
+            xq = p.op("ROW_QUANT_I8", [x_final, exp1], p.arena_buf(F.I8, [seq_len, H]))
+            w1_q, bias1, mults, shifts = pack_mlp_layer1_a(w1, b1, E, F_H1)
+            w1c = p.const_bytes(F.I8, [hid, H], w1_q.tobytes())
+            b1c = p.const_bytes(F.I32, [hid], bias1.astype("<i4").tobytes())
+            m1c = p.const_bytes(F.I32, [hid], mults.astype("<i4").tobytes())
+            s1c = p.const_bytes(F.I32, [hid], shifts.astype("<i4").tobytes())
+            h1 = p.op("MATMUL_RQ", [xq, w1c, b1c, m1c, s1c],
+                      p.arena_buf(F.I8, [seq_len, hid]), [0, 0, 1])
+        else:
+            # Dynamic-exponent fallback: Q8/Q4 G32 matmul with activation ROW_EXP
+            # -> LUT8 ReLU, then the same fixed-scale non-dynamic LMHEAD layer2.
+            xf_q, xf_exp = quant_act(x_final)
+            wb1, bi1, sh1, _ = qfn(
+                w1, act_scale=2.0 ** (-F_RES), out_scale=2.0 ** (-F_H1),
+                bias_f32=b1, dyn_out_bits=F_H1)
+            wb1c = p.const_bytes(F.U8, [hid, (H // 32) * blk_bytes], wb1)
+            b1c = p.const_bytes(F.I32, [hid], bi1.tobytes())
+            s1c = p.const_bytes(F.I32, [hid], sh1.tobytes())
+            lin1 = p.op(op_mm, [xf_q, wb1c, b1c, s1c, xf_exp],
+                        p.arena_buf(F.I8, [seq_len, hid]), [0, 0, H])
+            relu_tab = np.array([max(0, i - 128) for i in range(256)], dtype=np.int8)
+            reluc = p.const_bytes(F.I8, [256], relu_tab.tobytes())
+            h1 = p.op("LUT8", [lin1, reluc], p.arena_buf(F.I8, [seq_len, hid]))
+        # Layer 2: fixed-scale i8 activation [seq,hid] -> int32 Q8 logits.
+        n_out = w2.shape[0]
+        wb2, bi2, sh2, bsh2 = qfn(
+            w2, act_scale=2.0 ** (-F_H1), out_scale=2.0 ** (-F_LOGIT),
+            bias_f32=b2, for_lmhead=True, dyn_out_bits=None)
+        if bsh2 > 24:
+            raise ValueError(f"MLP layer2 bias_shift={bsh2} > 24")
+        w2c = p.const_bytes(F.U8, [n_out, (hid // 32) * blk_bytes], wb2)
+        b2c = p.const_bytes(F.I32, [n_out], bi2.tobytes())
+        s2c = p.const_bytes(F.I32, [n_out], sh2.tobytes())
+        logits = p.op(op_lm, [h1, w2c, b2c, s2c, None],
+                      p.arena_buf(F.I32, [n_out]), [0, int(bsh2), hid])
     else:
-        lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
-        if lm_ids:
-            sel = np.asarray(lm_ids, dtype=np.int64)
-            assert sel.ndim == 1 and sel.size > 0 and int(sel.max()) < lm_w.shape[0]
-            lm_w = lm_w[sel]
-    n_out = lm_w.shape[0]
-    wb, bi32, sh, _ = qfn(
-        lm_w,
-        act_scale=2.0 ** (-F_RES),
-        out_scale=2.0 ** (-F_LOGIT),
-        bias_f32=head_bias,
-        for_lmhead=True,
-        dyn_out_bits=F_LOGIT,
-    )
-    lm_wc = p.const_bytes(F.U8, [n_out, (H // 32) * blk_bytes], wb)
-    bc = p.const_bytes(F.I32, [n_out], bi32.tobytes()) if bi32 is not None else None
-    lm_sc = p.const_bytes(F.I32, [n_out], sh.tobytes())
-    logits = p.op(
-        op_lm,
-        [xf_q, lm_wc, bc, lm_sc, None, xf_exp],
-        p.arena_buf(F.I32, [n_out]),
-        [0, 0, H],
-    )
+        xf_q, xf_exp = quant_act(x_final)
+        head_bias = None
+        if verdict_head is not None:
+            if lm_ids:
+                raise ValueError("verdict_head and lm_ids are mutually exclusive")
+            lm_w, head_bias = verdict_head
+            if lm_w.ndim != 2 or lm_w.shape[1] != H:
+                raise ValueError(f"verdict head must be [N,{H}], got {lm_w.shape}")
+            if head_bias.shape != (lm_w.shape[0],):
+                raise ValueError("verdict head bias shape mismatch")
+            if fold_rmsnorm:
+                lm_w = lm_w.astype(np.float32) * final_gamma[None, :]
+        else:
+            lm_w = weights["lm_head.weight"] if "lm_head.weight" in weights else emb_f32
+            if lm_ids:
+                sel = np.asarray(lm_ids, dtype=np.int64)
+                assert sel.ndim == 1 and sel.size > 0 and int(sel.max()) < lm_w.shape[0]
+                lm_w = lm_w[sel]
+        n_out = lm_w.shape[0]
+        wb, bi32, sh, _ = qfn(
+            lm_w,
+            act_scale=2.0 ** (-F_RES),
+            out_scale=2.0 ** (-F_LOGIT),
+            bias_f32=head_bias,
+            for_lmhead=True,
+            dyn_out_bits=F_LOGIT,
+        )
+        lm_wc = p.const_bytes(F.U8, [n_out, (H // 32) * blk_bytes], wb)
+        bc = p.const_bytes(F.I32, [n_out], bi32.tobytes()) if bi32 is not None else None
+        lm_sc = p.const_bytes(F.I32, [n_out], sh.tobytes())
+        logits = p.op(
+            op_lm,
+            [xf_q, lm_wc, bc, lm_sc, None, xf_exp],
+            p.arena_buf(F.I32, [n_out]),
+            [0, 0, H],
+        )
     p.output = logits.id
 
     arena_bytes = p.pack_arena()
+    pruned_note = ""
+    if masks:
+        kept = {str(l): int(masks[l].size) for l in sorted(masks)}
+        pruned_note = f" ffn_kept={kept}"
     print(
-        f"[pack] {quant_mode}: layers={n_layers} H={H} FFN={ffn} V={V} seq={seq_len} "
+        f"[pack] {quant_mode}: layers={use_layers}/{n_layers} H={H} FFN={ffn}{pruned_note} "
+        f"V={V} seq={seq_len} fold_rmsnorm={fold_rmsnorm} "
         f"ops={len(p.ops)} bufs={len(p.bufs)} arena={arena_bytes/1024:.1f} KiB "
         f"weights={len(p.data)/(1024*1024):.2f} MiB"
     )
@@ -545,6 +732,29 @@ def main():
     ap.add_argument("--verdict-head", default="",
                     help="verdict head safetensors ('weight' [N,H], 'bias' [N]); "
                          "replaces the LM head with an N-class linear classifier")
+    ap.add_argument("--verdict-mlp", default="",
+                    help="2-layer MLP verdict head safetensors ('w1' [HID,H], "
+                         "'b1' [HID], 'w2' [N,HID], 'b2' [N]); mutually "
+                         "exclusive with --verdict-head")
+    ap.add_argument("--mlp-mode", choices=["a", "b"], default="a",
+                    help="--verdict-mlp layer-1 path: 'a' = fixed-scale "
+                         "ROW_EXP/ROW_QUANT_I8 + MATMUL_RQ(act=relu) (default); "
+                         "'b' = dynamic-exponent G32 matmul + LUT8 ReLU")
+    ap.add_argument("--mlp-hidden-bits", type=int, default=5,
+                    help="fixed-point fraction bits for the i8 hidden (layer 1 out)")
+    ap.add_argument("--mlp-fixed-exp", type=int, default=8,
+                    help="mlp-mode a: constant ROW_EXP exponent E for x_final")
+    ap.add_argument("--fold-rmsnorm", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="compile-time fold RMSNorm gammas into following "
+                         "column weights / head first layer (default: on)")
+    ap.add_argument("--num-layers", type=int, default=None,
+                    help="static layer pruning: keep only model.layers.0..L-1 "
+                         "before the final norm and verdict head")
+    ap.add_argument("--ffn-keep-mask", default="",
+                    help="JSON file of per-layer kept SwiGLU channel indices; "
+                         "either {\"<layer>\": [...]} or {\"layers\": {...}}. "
+                         "Each kept width must be a non-empty multiple of 32.")
     ap.add_argument("--window-policy", choices=["keep_head_tail", "fail_closed"],
                     default="keep_head_tail")
     ap.add_argument("--head-keep", type=int, default=24,
@@ -564,15 +774,30 @@ def main():
     lm_ids = [int(x) for x in args.lm_ids.split(",") if x.strip()] if args.lm_ids else None
     class_names = ([c.strip() for c in args.classes.split(",") if c.strip()]
                    if args.classes else list(VERDICT_CLASSES))
-    if args.tokenizer and not args.verdict_head:
-        raise SystemExit("--tokenizer requires --verdict-head (eval packages carry both)")
-    if args.verdict_head and not args.tokenizer:
-        raise SystemExit("--verdict-head requires --tokenizer (its scores are the verdict)")
+    if args.verdict_head and args.verdict_mlp:
+        raise SystemExit("--verdict-head and --verdict-mlp are mutually exclusive")
+    has_head = bool(args.verdict_head or args.verdict_mlp)
+    if args.tokenizer and not has_head:
+        raise SystemExit("--tokenizer requires --verdict-head or --verdict-mlp")
+    if has_head and not args.tokenizer:
+        raise SystemExit("--verdict-head/--verdict-mlp requires --tokenizer")
     verdict_head = load_verdict_head(args.verdict_head) if args.verdict_head else None
-    if verdict_head is not None and verdict_head[0].shape[0] != len(class_names):
+    verdict_mlp = load_verdict_mlp(args.verdict_mlp) if args.verdict_mlp else None
+    n_head_rows = (verdict_head[0].shape[0] if verdict_head is not None else
+                   (verdict_mlp[2].shape[0] if verdict_mlp is not None else None))
+    if n_head_rows is not None and n_head_rows != len(class_names):
         raise SystemExit(
-            f"--verdict-head has {verdict_head[0].shape[0]} rows but "
+            f"verdict head has {n_head_rows} rows but "
             f"{len(class_names)} class names are configured")
+    ffn_keep_mask = None
+    if args.ffn_keep_mask:
+        with open(args.ffn_keep_mask, "r", encoding="utf-8") as f:
+            raw_mask = json.load(f)
+        if isinstance(raw_mask, dict) and "layers" in raw_mask:
+            raw_mask = raw_mask["layers"]
+        if not isinstance(raw_mask, dict):
+            raise SystemExit("--ffn-keep-mask must be a JSON object keyed by layer")
+        ffn_keep_mask = {str(k): [int(x) for x in v] for k, v in raw_mask.items()}
     seq_len = args.seq if args.seq is not None else (138 if args.tokenizer else 64)
     merged = load_merged_weights(args.base, args.adapter or None, args.adapter_config or None)
     if args.vocab_remap:
@@ -613,8 +838,12 @@ def main():
         modes = ["int4", "int8"] if args.quant == "both" else [args.quant]
         for mode in modes:
             suffix = "i4" if mode == "int4" else "i8"
-            plan = build_qwen2_plan(merged, seq_len, mode, lm_ids=lm_ids,
-                                    verdict_head=verdict_head)
+            plan = build_qwen2_plan(
+                merged, seq_len, mode, lm_ids=lm_ids, verdict_head=verdict_head,
+                verdict_mlp=verdict_mlp, fold_rmsnorm=args.fold_rmsnorm,
+                num_layers=args.num_layers, ffn_keep_mask=ffn_keep_mask,
+                mlp_mode=args.mlp_mode, mlp_hidden_bits=args.mlp_hidden_bits,
+                mlp_fixed_exp=args.mlp_fixed_exp)
             pkg, h = F.finish(plan, sign_fn, meta=meta)
             out_path = f"{args.out_prefix}-{suffix}.sbm"
             with open(out_path, "wb") as f:

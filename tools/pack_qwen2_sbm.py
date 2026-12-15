@@ -646,16 +646,18 @@ def build_qwen2_plan(weights, seq_len, quant_mode, lm_ids=None, rope_theta=10000
             reluc = p.const_bytes(F.I8, [256], relu_tab.tobytes())
             h1 = p.op("LUT8", [lin1, reluc], p.arena_buf(F.I8, [seq_len, hid]))
         # Layer 2: fixed-scale i8 activation [seq,hid] -> int32 Q8 logits.
+        # The tiny MLP layer2 always uses Q8G32_LMHEAD_I32, including in the
+        # i4 package, so the head is independent of the transformer weight mode.
         n_out = w2.shape[0]
-        wb2, bi2, sh2, bsh2 = qfn(
+        wb2, bi2, sh2, bsh2 = quantize_q8g32_matrix(
             w2, act_scale=2.0 ** (-F_H1), out_scale=2.0 ** (-F_LOGIT),
             bias_f32=b2, for_lmhead=True, dyn_out_bits=None)
         if bsh2 > 24:
             raise ValueError(f"MLP layer2 bias_shift={bsh2} > 24")
-        w2c = p.const_bytes(F.U8, [n_out, (hid // 32) * blk_bytes], wb2)
+        w2c = p.const_bytes(F.U8, [n_out, (hid // 32) * 36], wb2)
         b2c = p.const_bytes(F.I32, [n_out], bi2.tobytes())
         s2c = p.const_bytes(F.I32, [n_out], sh2.tobytes())
-        logits = p.op(op_lm, [h1, w2c, b2c, s2c, None],
+        logits = p.op("Q8G32_LMHEAD_I32", [h1, w2c, b2c, s2c, None],
                       p.arena_buf(F.I32, [n_out]), [0, int(bsh2), hid])
     else:
         xf_q, xf_exp = quant_act(x_final)

@@ -193,6 +193,7 @@ def quantize_q4g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
     nibbles w_u4 = w_s4 + 8, per-row shared shift + per-group int16 scale_g).
     When dyn_out_bits is set, bias_i32 is quantized directly in Q(dyn_out_bits)
     (bias_shift=0) for dynamic per-row activation exponent matmul."""
+    w_f32 = np.ascontiguousarray(w_f32, dtype=np.float32)
     N, K = w_f32.shape
     assert K % 32 == 0, f"K={K} not divisible by 32"
     ng = K // 32
@@ -258,6 +259,7 @@ def quantize_q8g32_matrix(w_f32, act_scale=1.0 / 32.0, out_scale=1.0 / 32.0,
                           bias_f32=None, for_lmhead=False, dyn_out_bits=None):
     """Quantize [N, K] float32 matrix into Q8G32 (36 B / 32 weights: 32B int8 +
     2B int16 scale_g + 2B int16 w_sum)."""
+    w_f32 = np.ascontiguousarray(w_f32, dtype=np.float32)
     N, K = w_f32.shape
     assert K % 32 == 0, f"K={K} not divisible by 32"
     ng = K // 32

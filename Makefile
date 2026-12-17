@@ -25,8 +25,14 @@ $(BUILD)/sbl-sign: tools/sbl-sign.c src/blake2s.c src/spx_b2s.c
 	@mkdir -p $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Isrc $^ -o $@
 
-.PHONY: all shared test check-freestanding check-license clean
+.PHONY: all shared sbl-bench test check-freestanding check-license clean
 all: $(BUILD)/libsbl.a $(BUILD)/sbl-sign
+
+sbl-bench: $(BUILD)/sbl-bench
+$(BUILD)/sbl-bench: tools/sbl-bench.c $(SRC) src/kern_x86.c
+	@mkdir -p $(BUILD)
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O3 -Wall -Wextra -Werror -Iinclude \
+	  -DSBL_ENABLE_X86_SIMD -fno-strict-overflow -fno-strict-aliasing $^ -o $@
 
 $(BUILD)/src/%.o: src/%.c
 	@mkdir -p $(dir $@)
